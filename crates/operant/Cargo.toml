@@ -14,10 +14,14 @@ categories = ["science", "simulation", "hardware-support"]
 [lints]
 workspace = true
 
+[features]
+default = ["cuda"]
+cuda = ["dep:cuda-async", "dep:cuda-core", "dep:cutile"]
+
 [dependencies]
-cuda-async.workspace = true
-cuda-core.workspace = true
-cutile.workspace = true
+cuda-async = { workspace = true, optional = true }
+cuda-core = { workspace = true, optional = true }
+cutile = { workspace = true, optional = true }
 tempfile.workspace = true
 
 [dev-dependencies]

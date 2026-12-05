@@ -11,6 +11,12 @@ use cuda_async::cuda_graph::Scope;
 use cuda_async::error::DeviceError;
 use cutile::prelude::*;
 
+pub use crate::lander::{
+    LUNAR_LANDER_ACTIONS, LUNAR_LANDER_MAX_STEPS, LUNAR_LANDER_OBS_DIM, LUNAR_LANDER_PAD_HALF_W,
+    LanderAction, LanderOutcome, LunarLander, LunarLanderState, lunar_lander_step,
+    lunar_lander_terrain_y,
+};
+
 /// Alignment width for padded observation tiles and decoder/action-mask rows (`16`).
 pub const ROW: usize = 16;
 

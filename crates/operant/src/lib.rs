@@ -1,23 +1,33 @@
 //! # Operant
 //!
-//! GPU-only reinforcement learning in pure Rust on [`NVIDIA/cuda-rust`](https://github.com/NVIDIA/cuda-rust):
-//! - Every GPU kernel ([`kernels`], [`env::cartpole_kernels`]) is Rust, JIT-compiled by cuTile (`bf16`/`f32` Tensor
-//!   Core `mma`, recompute-fused MinGRU forward/backward, vectorized GAE/PPO, parallel Muon, `select` physics).
-//! - Envs implement [`env::Env`]; [`ppo::Ppo`] captures rollout + learner into CUDA graphs, either strictly
-//!   on-policy or double-buffered across two streams (`0` PCIe bytes per rollout step).
+//! GPU-resident reinforcement learning in pure Rust on [`NVIDIA/cuda-rust`](https://github.com/NVIDIA/cuda-rust):
+//! - With the default `cuda` feature enabled, every GPU kernel runs in pure Rust JIT-compiled by cuTile (`bf16`/`f32`
+//!   Tensor Core `mma`, recompute-fused MinGRU / MLP forward/backward, vectorized GAE/PPO, parallel Muon).
+//! - With `default-features = false`, the crate exposes pure-CPU [`policy::HostPolicy`], [`policy::PolicyWeights`],
+//!   [`lander`], and [`rng`] with **zero CUDA dependencies**, so trained checkpoints can run natively on macOS,
+//!   Windows, or non-CUDA Linux machines.
 
+#[cfg(feature = "cuda")]
 pub mod env;
+#[cfg(feature = "cuda")]
 pub mod kernels;
+pub mod lander;
 pub mod policy;
+#[cfg(feature = "cuda")]
 pub mod ppo;
 pub mod rng;
 
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
+#[cfg(feature = "cuda")]
 pub use cuda_core::{Context as CudaContext, Stream as CudaStream};
+#[cfg(feature = "cuda")]
 pub use cutile::prelude::CudaGraph;
+#[cfg(feature = "cuda")]
 pub use cutile::tensor::Tensor as GpuTensor;
 
+#[cfg(feature = "cuda")]
 use cutile::prelude::*;
 
 /// Errors returned by the trainer, envs and helpers.
@@ -44,17 +54,20 @@ impl core::error::Error for Error {}
 pub type Result<T> = core::result::Result<T, Error>;
 
 /// Maps a `cuda_core` / `cutile` error into [`Error::Cuda`].
+#[cfg(feature = "cuda")]
 pub fn map_cuda_err(err: impl core::fmt::Display) -> Error {
     Error::Cuda(err.to_string())
 }
 
 /// Returns `true` if a CUDA device is available.
+#[cfg(feature = "cuda")]
 #[must_use]
 pub fn is_cuda_available() -> bool {
     CudaContext::new(0).is_ok()
 }
 
 /// Allocates a zero-filled device tensor on `stream`.
+#[cfg(feature = "cuda")]
 pub fn zeros<T: cuda_core::DType + cuda_core::DeviceCopy>(
     stream: &Arc<CudaStream>,
     shape: &[usize],
@@ -65,6 +78,7 @@ pub fn zeros<T: cuda_core::DType + cuda_core::DeviceCopy>(
 }
 
 /// Copies a device tensor back to the host on `stream` without consuming it.
+#[cfg(feature = "cuda")]
 pub fn tensor_to_host<T: cuda_core::DType>(
     tensor: &GpuTensor<T>,
     stream: &Arc<CudaStream>,
@@ -77,6 +91,7 @@ pub fn tensor_to_host<T: cuda_core::DType>(
 }
 
 /// Uploads a host slice into a device tensor of the given `shape` on `stream`.
+#[cfg(feature = "cuda")]
 pub fn tensor_from_host<T: cuda_core::DType + cuda_core::DeviceCopy>(
     stream: &Arc<CudaStream>,
     data: &[T],

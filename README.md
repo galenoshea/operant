@@ -38,6 +38,16 @@ cargo train
 cargo run --release --example watch
 ```
 
+Or train the GPU-native **Lunar Lander** on CUDA and watch it in a Bevy 2D window (the Bevy viewer compiles without CUDA on macOS/Windows/Linux):
+
+```sh
+# Train on your CUDA machine (saves checkpoints/lunar_lander.policy)
+cargo lander --features train -- --train-only
+
+# Watch natively in Bevy (no CUDA needed — copy the .policy file to your laptop if training remotely)
+cargo lander
+```
+
 `cargo train` opens a live terminal dashboard and saves a policy to
 `checkpoints/cartpole.policy` when training ends. Training JIT-compiles the GPU
 kernels at startup. Press `q` to stop training early and save the current policy.

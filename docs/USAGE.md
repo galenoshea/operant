@@ -65,6 +65,22 @@ cargo run --release --example watch
   ```
 - **Controls:** `q`, `Esc`, or `Ctrl-C` quits.
 
+### Lunar Lander Bevy 2D viewer & trainer (`operant-lander`)
+
+```sh
+# Train on a CUDA GPU machine (saves checkpoints/lunar_lander.policy in ~0.4s after JIT):
+cargo lander --features train -- --train-only
+
+# Watch natively in a Bevy 2D window (zero CUDA required — runs on macOS, Windows, or Linux):
+cargo lander
+```
+
+`cargo lander` is an alias in [.cargo/config.toml](../.cargo/config.toml) for `cargo run --profile viewer -p operant-lander`.
+
+- By default `operant-lander` builds with `operant` (`default-features = false`, pure CPU `HostPolicy` + `lunar_lander_step`), so you can train on a headless Linux GPU server, copy `checkpoints/lunar_lander.policy` to your Mac/PC, and run `cargo lander` natively at 60–120 FPS with no CUDA installed locally.
+- Pass `--features train -- --train` on a desktop CUDA machine to train and immediately open the window, `-- --checkpoint PATH` for a custom file, or `-- --manual` to fly manually.
+- **Controls:** `Space` pause, `R` new drop, `M` toggle Autopilot/Manual (`WASD`/Arrow keys), `1`/`2`/`3` speed (`0.5×`/`1×`/`2×`), `Q`/`Esc` quit.
+
 ---
 
 ## 3. Using `operant` as a Rust Library
@@ -259,3 +275,4 @@ Individual test targets:
 | `cargo test --test policy_parity` | Host `HostPolicy` + `cartpole_step` match GPU rollout buffers |
 | `cargo test --test ppo_train` | End-to-end CartPole solve, checkpoint export, async overlap, and `CH = 64` tiling (`bf16` & `fp32`) |
 | `cargo test --test general_envs_and_policies` | 5-action dynamically masked 20-obs env, `Mlp(32/64)`, `MinGru(64)`, `horizon = 16 / 64`, `update_epochs = 2` |
+| `cargo test --test lunar_lander` | GPU↔CPU `LunarLander` physics parity, GPU PPO training, and 50-drop CPU `HostPolicy` landing eval |

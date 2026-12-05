@@ -1,29 +1,16 @@
-//! Policy traits, built-in GPU architectures ([`MinGru`], [`Mlp`]), and host-side checkpoint / evaluation helpers.
+//! Policy traits, built-in GPU architectures (when `cuda` is enabled), and pure-CPU checkpoint / evaluation helpers.
 //!
-//! GPU training is generic over [`Policy`]: use [`MinGru`] (2-layer recurrent MinGRU, default `hidden = 32`),
-//! [`Mlp`] (2-layer feedforward SiLU MLP), or implement [`Policy`] + [`PolicyState`] for custom cuTile models.
-//! [`HostPolicy`] and [`PolicyWeights`] are for host-side watching / checkpoint I/O (training never touches them).
+//! [`HostPolicy`] and [`PolicyWeights`] require no CUDA and work on any platform for running trained checkpoints.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::Path;
-use std::sync::Arc;
 
-use cuda_async::cuda_graph::Scope;
-use cuda_async::error::DeviceError;
-use cutile::core::bf16;
-use cutile::prelude::*;
-use cutile::tile_kernel::CompileOptions;
 use tempfile::NamedTempFile;
 
-use crate::env::ROW;
-use crate::kernels::{
-    copy_row, copy_w_all, dec_bwd, dec_fwd, enc_gru1_fwd, gru1_enc_bwd_fused, gru2_bwd_fused,
-    gru2_fwd, mingru_infer, mlp_bwd, mlp_fwd, mlp_infer, mlp_muon_mat, mlp_reduce_mat,
-    muon_step_all, policy_step_bin, reduce_all_grads,
-};
-use crate::rng::Xoshiro256PlusPlus;
-use crate::{CudaStream, Error, GpuTensor, Result, tensor_from_host, tensor_to_host, zeros};
+use crate::{Error, Result};
+
+const ROW: usize = 16;
 
 /// Recurrent hidden width (matches the trainer).
 pub const HIDDEN: usize = 32;
@@ -208,1130 +195,1169 @@ impl HostPolicy {
 // GPU Policy trait + built-in MinGru and Mlp architectures (Muon-only)
 // ---------------------------------------------------------------------------
 
-mod sealed {
-    pub trait Sealed {}
-    impl Sealed for f32 {}
-    impl Sealed for cutile::core::bf16 {}
-}
+#[cfg(feature = "cuda")]
+mod gpu {
+    use std::sync::Arc;
 
-/// Activation element type supported by GPU policies ([`f32`] or [`bf16`]).
-pub trait Elem: sealed::Sealed + cuda_core::DType + cuda_core::DeviceCopy + Send + 'static {
-    /// cuTile element type name (`"f32"` or `"bf16"`).
-    const TILE_NAME: &'static str;
-    /// Whether Tensor Core `mma` converts operands to `tf32` (`"true"` for `f32`, `"false"` for `bf16`).
-    const TF32: &'static str;
-    /// Rollout policy kernel occupancy target (`2` for `f32`, `4` for `bf16`).
-    const POL_OCC: i32;
-    /// Optional occupancy target for `dec_bwd` (`Some(2)` for `f32`, `None` for `bf16`).
-    const DEC_BWD_OCC: Option<i32>;
-    /// Whether this activation type maintains a separate shadow weight buffer (`true` for `bf16`).
-    const NEEDS_SHADOW: bool;
-    /// Converts a host `f32` value into `Self`.
-    fn from_f32(v: f32) -> Self;
-    /// Selects the weight tensor read by rollout / forward / backward kernels (`master` for `f32`, `shadow` for `bf16`).
-    fn active_weights<'a>(
-        master: &'a GpuTensor<f32>,
-        shadow: &'a GpuTensor<Self>,
-    ) -> &'a GpuTensor<Self>;
-}
+    use cuda_async::cuda_graph::Scope;
+    use cuda_async::error::DeviceError;
+    use cutile::core::bf16;
+    use cutile::prelude::*;
+    use cutile::tile_kernel::CompileOptions;
 
-impl Elem for f32 {
-    const TILE_NAME: &'static str = "f32";
-    const TF32: &'static str = "true";
-    const POL_OCC: i32 = 2;
-    const DEC_BWD_OCC: Option<i32> = Some(2);
-    const NEEDS_SHADOW: bool = false;
+    use super::{HIDDEN, PolicyWeights};
+    use crate::env::ROW;
+    use crate::kernels::{
+        copy_row, copy_w_all, dec_bwd, dec_fwd, enc_gru1_fwd, gru1_enc_bwd_fused, gru2_bwd_fused,
+        gru2_fwd, mingru_infer, mlp_bwd, mlp_fwd, mlp_infer, mlp_muon_mat, mlp_reduce_mat,
+        muon_step_all, policy_step_bin, reduce_all_grads,
+    };
+    use crate::rng::Xoshiro256PlusPlus;
+    use crate::{CudaStream, Error, GpuTensor, Result, tensor_from_host, tensor_to_host, zeros};
 
-    fn from_f32(v: f32) -> Self {
-        v
+    mod sealed {
+        pub trait Sealed {}
+        impl Sealed for f32 {}
+        impl Sealed for cutile::core::bf16 {}
     }
 
-    fn active_weights<'a>(
-        master: &'a GpuTensor<f32>,
-        _shadow: &'a GpuTensor<Self>,
-    ) -> &'a GpuTensor<Self> {
-        master
-    }
-}
-
-impl Elem for bf16 {
-    const TILE_NAME: &'static str = "bf16";
-    const TF32: &'static str = "false";
-    const POL_OCC: i32 = 4;
-    const DEC_BWD_OCC: Option<i32> = None;
-    const NEEDS_SHADOW: bool = true;
-
-    fn from_f32(v: f32) -> Self {
-        bf16::from_f32(v)
-    }
-
-    fn active_weights<'a>(
-        _master: &'a GpuTensor<f32>,
-        shadow: &'a GpuTensor<Self>,
-    ) -> &'a GpuTensor<Self> {
-        shadow
-    }
-}
-
-/// Static dimensions and optimizer constants passed to [`Policy::build`].
-#[derive(Clone, Copy, Debug)]
-pub struct PolicyBuildSpec {
-    /// Total parallel agents.
-    pub agents: usize,
-    /// Rollout horizon `T` (`16`, `32`, or `64`).
-    pub horizon: usize,
-    /// Block-time-major groups (`4` agents each) per minibatch.
-    pub nb: usize,
-    /// Weight-gradient partial chunks per minibatch (`64` or `128`).
-    pub ch: usize,
-    /// Active observation dimensions (`1..=128`).
-    pub obs_dim: usize,
-    /// Power-of-two padded observation stride (`16`, `32`, `64`, or `128`).
-    pub obs_stride: usize,
-    /// Discrete actions (`2..=15`).
-    pub n_actions: usize,
-    /// Whether the environment writes dynamic legal-action masks to `StepIo::mask`.
-    pub uses_action_mask: bool,
-    /// Number of rollout slots (`1` for sync, `2` for async).
-    pub num_slots: usize,
-    /// Whether async rollout weight snapshotting is active.
-    pub async_rollout: bool,
-    /// Weight initialization seed.
-    pub seed: u64,
-    /// Global gradient-norm clip threshold.
-    pub max_grad_norm: f32,
-    /// Muon Nesterov momentum.
-    pub momentum: f32,
-}
-
-/// Device buffers passed into [`PolicyState::record_fused_rollout_step`] for fused rollout fast paths.
-#[derive(Debug)]
-pub struct FusedRolloutCtx<'a, A: Elem> {
-    /// Rollout step index (`0..horizon`).
-    pub t: i32,
-    /// Block-time-major rollout observations `[A/4, TB, O]`.
-    pub slot_obs: &'a mut GpuTensor<A>,
-    /// Block-time-major rollout aux `[A/4, TB, 8]`.
-    pub slot_aux: &'a mut GpuTensor<f32>,
-    /// Block-time-major rollout terminal flags `[A/4, TB, 1]`.
-    pub slot_term: &'a mut GpuTensor<A>,
-    /// Sampled actions `[A, 1]`.
-    pub act: &'a mut GpuTensor<f32>,
-    /// Compact per-agent episode stats `[A, 8]`.
-    pub pst: &'a mut GpuTensor<f32>,
-    /// Current env observations `[A, O]`.
-    pub obs: &'a GpuTensor<f32>,
-    /// Previous step rewards `[A, 1]`.
-    pub rew: &'a GpuTensor<f32>,
-    /// Previous step terminal flags `[A, 1]`.
-    pub term: &'a GpuTensor<f32>,
-    /// Previous step truncation flags `[A, 1]`.
-    pub trunc: &'a GpuTensor<f32>,
-    /// Legal-action mask `[A, 16]`.
-    pub mask: &'a GpuTensor<f32>,
-}
-
-/// Device buffers passed into [`PolicyState::record_forward`].
-#[derive(Debug)]
-pub struct ForwardCtx<'a, A: Elem> {
-    /// Rollout slot index (`0` for sync, `0` or `1` for async).
-    pub slot_idx: usize,
-    /// Starting block-time-major group index for this minibatch.
-    pub a0b: i32,
-    /// Rollout observations `[A/4, TB, O]`.
-    pub slot_obs: &'a GpuTensor<A>,
-    /// Rollout terminal flags `[A/4, TB, 1]`.
-    pub slot_term: &'a GpuTensor<A>,
-    /// Output logits + value `[NB, TB, 16]` (`f32`).
-    pub dec_out: &'a mut GpuTensor<f32>,
-}
-
-/// Device buffers passed into [`PolicyState::record_backward_and_step`].
-#[derive(Debug)]
-pub struct BackwardCtx<'a, A: Elem> {
-    /// Starting block-time-major group index for this minibatch.
-    pub a0b: i32,
-    /// Rollout observations `[A/4, TB, O]`.
-    pub slot_obs: &'a GpuTensor<A>,
-    /// Rollout terminal flags `[A/4, TB, 1]`.
-    pub slot_term: &'a GpuTensor<A>,
-    /// Loss gradient w.r.t. decoder outputs `[NB, TB, 16]`.
-    pub gdec: &'a GpuTensor<A>,
-    /// Current learning rate scalar `[1]` (`f32`).
-    pub lr: &'a GpuTensor<f32>,
-}
-
-/// Specification for a GPU policy network trained by [`crate::ppo::Ppo`].
-///
-/// Built-in policies: [`MinGru`] (2-layer recurrent MinGRU) and [`Mlp`] (2-layer feedforward SiLU MLP).
-pub trait Policy: Sized + 'static {
-    /// Allocated device state (weights, Muon momentum, recurrent state, scratch) for activation type `A`.
-    type State<A: Elem>: PolicyState<A>;
-
-    /// Allocates and initializes device state on `stream`.
-    fn build<A: Elem>(
-        &self,
-        stream: &Arc<CudaStream>,
-        spec: PolicyBuildSpec,
-    ) -> Result<Self::State<A>>;
-}
-
-/// Device-resident policy state recorded into [`crate::ppo::Ppo`]'s CUDA graphs.
-pub trait PolicyState<A: Elem>: 'static {
-    /// Copies active learner weights into the async rollout weight snapshot (called only in `Execution::Async`).
-    fn record_sync_rollout_weights(
-        &mut self,
-        scope: &Scope,
-    ) -> core::result::Result<(), DeviceError>;
-
-    /// Saves initial recurrent state for `slot_idx` before a rollout begins (default: no-op for feedforward models).
-    fn record_save_rollout_state(
-        &mut self,
-        _scope: &Scope,
-        _slot_idx: usize,
-    ) -> core::result::Result<(), DeviceError> {
-        Ok(())
+    /// Activation element type supported by GPU policies ([`f32`] or [`bf16`]).
+    pub trait Elem:
+        sealed::Sealed + cuda_core::DType + cuda_core::DeviceCopy + Send + 'static
+    {
+        /// cuTile element type name (`"f32"` or `"bf16"`).
+        const TILE_NAME: &'static str;
+        /// Whether Tensor Core `mma` converts operands to `tf32` (`"true"` for `f32`, `"false"` for `bf16`).
+        const TF32: &'static str;
+        /// Rollout policy kernel occupancy target (`2` for `f32`, `4` for `bf16`).
+        const POL_OCC: i32;
+        /// Optional occupancy target for `dec_bwd` (`Some(2)` for `f32`, `None` for `bf16`).
+        const DEC_BWD_OCC: Option<i32>;
+        /// Whether this activation type maintains a separate shadow weight buffer (`true` for `bf16`).
+        const NEEDS_SHADOW: bool;
+        /// Converts a host `f32` value into `Self`.
+        fn from_f32(v: f32) -> Self;
+        /// Selects the weight tensor read by rollout / forward / backward kernels (`master` for `f32`, `shadow` for `bf16`).
+        fn active_weights<'a>(
+            master: &'a GpuTensor<f32>,
+            shadow: &'a GpuTensor<Self>,
+        ) -> &'a GpuTensor<Self>;
     }
 
-    /// Returns `true` if [`Self::record_fused_rollout_step`] handles rollout steps without calling
-    /// `Ppo`'s generic categorical sampler (allows skipping the rollout mask buffer on unmasked binary fast paths).
-    fn uses_fused_rollout(&self) -> bool {
-        false
-    }
+    impl Elem for f32 {
+        const TILE_NAME: &'static str = "f32";
+        const TF32: &'static str = "true";
+        const POL_OCC: i32 = 2;
+        const DEC_BWD_OCC: Option<i32> = Some(2);
+        const NEEDS_SHADOW: bool = false;
 
-    /// Optional single-kernel fused rollout step (inference + sampling + stats + recording).
-    /// Returning `None` runs [`Self::record_infer`] followed by `Ppo`'s built-in masked categorical sampler.
-    fn record_fused_rollout_step(
-        &mut self,
-        _scope: &Scope,
-        _ctx: FusedRolloutCtx<'_, A>,
-    ) -> Option<core::result::Result<(), DeviceError>> {
-        None
-    }
+        fn from_f32(v: f32) -> Self {
+            v
+        }
 
-    /// Single-step policy inference during rollout: reads `obs [A, O]` and `term [A, 1]`, updates any recurrent
-    /// state (clearing on `term > 0.5`), and writes `[A, 16]` logits + value into `dec_out`.
-    fn record_infer(
-        &mut self,
-        scope: &Scope,
-        obs: &GpuTensor<f32>,
-        term: &GpuTensor<f32>,
-        dec_out: &mut GpuTensor<f32>,
-    ) -> core::result::Result<(), DeviceError>;
-
-    /// Minibatch forward pass writing `[NB, TB, 16]` `f32` logits + value into `ctx.dec_out`.
-    fn record_forward(
-        &mut self,
-        scope: &Scope,
-        ctx: ForwardCtx<'_, A>,
-    ) -> core::result::Result<(), DeviceError>;
-
-    /// Backward pass from `ctx.gdec`, global gradient-norm clip, and Muon weight update using `ctx.lr`.
-    fn record_backward_and_step(
-        &mut self,
-        scope: &Scope,
-        ctx: BackwardCtx<'_, A>,
-    ) -> core::result::Result<(), DeviceError>;
-
-    /// Exports trained weights as [`PolicyWeights`] when supported (e.g. `MinGru` with `hidden == 32`).
-    fn export_weights(&self, _stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
-        Err(Error::Config(
-            "PolicyWeights export is only supported for MinGru(hidden = 32, obs_dim <= 16)".into(),
-        ))
-    }
-
-    /// Debug helper for exporting slot-0 initial recurrent states (`f32` only).
-    #[doc(hidden)]
-    fn debug_slot0_states(&self, _stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 2]> {
-        Err(Error::Config(
-            "debug_slot0_states requires recurrent f32 policy".into(),
-        ))
-    }
-}
-
-fn ge(dtype: &str, v: &[usize]) -> Vec<String> {
-    let mut out = Vec::with_capacity(v.len() + 1);
-    out.push(dtype.to_string());
-    out.extend(v.iter().map(ToString::to_string));
-    out
-}
-
-fn ge_mma(dtype: &str, tf32: &str, v: &[usize]) -> Vec<String> {
-    let mut out = Vec::with_capacity(v.len() + 2);
-    out.push(dtype.to_string());
-    out.push(tf32.to_string());
-    out.extend(v.iter().map(ToString::to_string));
-    out
-}
-
-fn g(v: &[usize]) -> Vec<String> {
-    v.iter().map(ToString::to_string).collect()
-}
-
-fn init_shadow<A: Elem>(
-    stream: &Arc<CudaStream>,
-    master: &[f32],
-    shape: &[usize],
-) -> Result<GpuTensor<A>> {
-    if A::NEEDS_SHADOW {
-        let data: Vec<A> = master.iter().map(|&v| A::from_f32(v)).collect();
-        tensor_from_host(stream, &data, shape)
-    } else {
-        zeros(stream, shape)
-    }
-}
-
-const RBM: usize = 16;
-const B_BLK: usize = 4;
-
-/// 2-layer recurrent MinGRU policy (`Encoder -> 2× MinGRU(hidden) -> Decoder`, no biases, Muon optimizer).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MinGru {
-    /// Recurrent hidden width (`32`, `64`, or `128`; default `32`).
-    pub hidden: usize,
-}
-
-impl Default for MinGru {
-    fn default() -> Self {
-        Self { hidden: HIDDEN }
-    }
-}
-
-impl MinGru {
-    /// Creates a `MinGru` policy with the given hidden width (`32`, `64`, or `128`).
-    #[must_use]
-    pub const fn with_hidden(hidden: usize) -> Self {
-        Self { hidden }
-    }
-}
-
-/// Device state for [`MinGru`].
-pub struct MinGruState<A: Elem> {
-    spec: PolicyBuildSpec,
-    h: usize,
-    tb: usize,
-    tc: usize,
-    dec_r: usize,
-    dec_nr: usize,
-    scale_enc: f32,
-    scale_gru: f32,
-    w_all: GpuTensor<f32>,
-    m_all: GpuTensor<f32>,
-    shadow: GpuTensor<A>,
-    rollout_w: Option<GpuTensor<A>>,
-    h1: GpuTensor<A>,
-    h2: GpuTensor<A>,
-    slot_st1: Vec<GpuTensor<A>>,
-    slot_st2: Vec<GpuTensor<A>>,
-    enc: GpuTensor<A>,
-    hp1: GpuTensor<A>,
-    x1: GpuTensor<A>,
-    hp2: GpuTensor<A>,
-    x2: GpuTensor<A>,
-    gx1: GpuTensor<A>,
-    gx2: GpuTensor<A>,
-    dwe: GpuTensor<f32>,
-    dwg1: [GpuTensor<f32>; 3],
-    dwg2: [GpuTensor<f32>; 3],
-    dwd: GpuTensor<f32>,
-    g_all: GpuTensor<f32>,
-    norm_parts: GpuTensor<f32>,
-}
-
-impl<A: Elem> MinGruState<A> {}
-
-fn init_mingru_weights(seed: u64, h: usize, obs_dim: usize, n_act: usize) -> Vec<f32> {
-    let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
-    let mut w = vec![0.0_f32; 16 * h * h];
-    let at = |slot: usize, k: usize, j: usize| (slot * h + k) * h + j;
-    let b_enc = core::f32::consts::SQRT_2 / (obs_dim as f32).sqrt();
-    for k in 0..obs_dim {
-        for j in 0..h {
-            w[at(8, k, j)] = rng.uniform_f32(-b_enc, b_enc);
+        fn active_weights<'a>(
+            master: &'a GpuTensor<f32>,
+            _shadow: &'a GpuTensor<Self>,
+        ) -> &'a GpuTensor<Self> {
+            master
         }
     }
-    let b_gru = 1.0 / (h as f32).sqrt();
-    for layer in 0..2 {
-        for k in 0..h {
-            for j in 0..3 * h {
-                w[at(layer * 4 + j / h, k, j % h)] = rng.uniform_f32(-b_gru, b_gru);
+
+    impl Elem for bf16 {
+        const TILE_NAME: &'static str = "bf16";
+        const TF32: &'static str = "false";
+        const POL_OCC: i32 = 4;
+        const DEC_BWD_OCC: Option<i32> = None;
+        const NEEDS_SHADOW: bool = true;
+
+        fn from_f32(v: f32) -> Self {
+            bf16::from_f32(v)
+        }
+
+        fn active_weights<'a>(
+            _master: &'a GpuTensor<f32>,
+            shadow: &'a GpuTensor<Self>,
+        ) -> &'a GpuTensor<Self> {
+            shadow
+        }
+    }
+
+    /// Static dimensions and optimizer constants passed to [`Policy::build`].
+    #[derive(Clone, Copy, Debug)]
+    pub struct PolicyBuildSpec {
+        /// Total parallel agents.
+        pub agents: usize,
+        /// Rollout horizon `T` (`16`, `32`, or `64`).
+        pub horizon: usize,
+        /// Block-time-major groups (`4` agents each) per minibatch.
+        pub nb: usize,
+        /// Weight-gradient partial chunks per minibatch (`64` or `128`).
+        pub ch: usize,
+        /// Active observation dimensions (`1..=128`).
+        pub obs_dim: usize,
+        /// Power-of-two padded observation stride (`16`, `32`, `64`, or `128`).
+        pub obs_stride: usize,
+        /// Discrete actions (`2..=15`).
+        pub n_actions: usize,
+        /// Whether the environment writes dynamic legal-action masks to `StepIo::mask`.
+        pub uses_action_mask: bool,
+        /// Number of rollout slots (`1` for sync, `2` for async).
+        pub num_slots: usize,
+        /// Whether async rollout weight snapshotting is active.
+        pub async_rollout: bool,
+        /// Weight initialization seed.
+        pub seed: u64,
+        /// Global gradient-norm clip threshold.
+        pub max_grad_norm: f32,
+        /// Muon Nesterov momentum.
+        pub momentum: f32,
+    }
+
+    /// Device buffers passed into [`PolicyState::record_fused_rollout_step`] for fused rollout fast paths.
+    #[derive(Debug)]
+    pub struct FusedRolloutCtx<'a, A: Elem> {
+        /// Rollout step index (`0..horizon`).
+        pub t: i32,
+        /// Block-time-major rollout observations `[A/4, TB, O]`.
+        pub slot_obs: &'a mut GpuTensor<A>,
+        /// Block-time-major rollout aux `[A/4, TB, 8]`.
+        pub slot_aux: &'a mut GpuTensor<f32>,
+        /// Block-time-major rollout terminal flags `[A/4, TB, 1]`.
+        pub slot_term: &'a mut GpuTensor<A>,
+        /// Sampled actions `[A, 1]`.
+        pub act: &'a mut GpuTensor<f32>,
+        /// Compact per-agent episode stats `[A, 8]`.
+        pub pst: &'a mut GpuTensor<f32>,
+        /// Current env observations `[A, O]`.
+        pub obs: &'a GpuTensor<f32>,
+        /// Previous step rewards `[A, 1]`.
+        pub rew: &'a GpuTensor<f32>,
+        /// Previous step terminal flags `[A, 1]`.
+        pub term: &'a GpuTensor<f32>,
+        /// Previous step truncation flags `[A, 1]`.
+        pub trunc: &'a GpuTensor<f32>,
+        /// Legal-action mask `[A, 16]`.
+        pub mask: &'a GpuTensor<f32>,
+    }
+
+    /// Device buffers passed into [`PolicyState::record_forward`].
+    #[derive(Debug)]
+    pub struct ForwardCtx<'a, A: Elem> {
+        /// Rollout slot index (`0` for sync, `0` or `1` for async).
+        pub slot_idx: usize,
+        /// Starting block-time-major group index for this minibatch.
+        pub a0b: i32,
+        /// Rollout observations `[A/4, TB, O]`.
+        pub slot_obs: &'a GpuTensor<A>,
+        /// Rollout terminal flags `[A/4, TB, 1]`.
+        pub slot_term: &'a GpuTensor<A>,
+        /// Output logits + value `[NB, TB, 16]` (`f32`).
+        pub dec_out: &'a mut GpuTensor<f32>,
+    }
+
+    /// Device buffers passed into [`PolicyState::record_backward_and_step`].
+    #[derive(Debug)]
+    pub struct BackwardCtx<'a, A: Elem> {
+        /// Starting block-time-major group index for this minibatch.
+        pub a0b: i32,
+        /// Rollout observations `[A/4, TB, O]`.
+        pub slot_obs: &'a GpuTensor<A>,
+        /// Rollout terminal flags `[A/4, TB, 1]`.
+        pub slot_term: &'a GpuTensor<A>,
+        /// Loss gradient w.r.t. decoder outputs `[NB, TB, 16]`.
+        pub gdec: &'a GpuTensor<A>,
+        /// Current learning rate scalar `[1]` (`f32`).
+        pub lr: &'a GpuTensor<f32>,
+    }
+
+    /// Specification for a GPU policy network trained by [`crate::ppo::Ppo`].
+    ///
+    /// Built-in policies: [`MinGru`] (2-layer recurrent MinGRU) and [`Mlp`] (2-layer feedforward SiLU MLP).
+    pub trait Policy: Sized + 'static {
+        /// Allocated device state (weights, Muon momentum, recurrent state, scratch) for activation type `A`.
+        type State<A: Elem>: PolicyState<A>;
+
+        /// Allocates and initializes device state on `stream`.
+        fn build<A: Elem>(
+            &self,
+            stream: &Arc<CudaStream>,
+            spec: PolicyBuildSpec,
+        ) -> Result<Self::State<A>>;
+    }
+
+    /// Device-resident policy state recorded into [`crate::ppo::Ppo`]'s CUDA graphs.
+    pub trait PolicyState<A: Elem>: 'static {
+        /// Copies active learner weights into the async rollout weight snapshot (called only in `Execution::Async`).
+        fn record_sync_rollout_weights(
+            &mut self,
+            scope: &Scope,
+        ) -> core::result::Result<(), DeviceError>;
+
+        /// Saves initial recurrent state for `slot_idx` before a rollout begins (default: no-op for feedforward models).
+        fn record_save_rollout_state(
+            &mut self,
+            _scope: &Scope,
+            _slot_idx: usize,
+        ) -> core::result::Result<(), DeviceError> {
+            Ok(())
+        }
+
+        /// Returns `true` if [`Self::record_fused_rollout_step`] handles rollout steps without calling
+        /// `Ppo`'s generic categorical sampler (allows skipping the rollout mask buffer on unmasked binary fast paths).
+        fn uses_fused_rollout(&self) -> bool {
+            false
+        }
+
+        /// Optional single-kernel fused rollout step (inference + sampling + stats + recording).
+        /// Returning `None` runs [`Self::record_infer`] followed by `Ppo`'s built-in masked categorical sampler.
+        fn record_fused_rollout_step(
+            &mut self,
+            _scope: &Scope,
+            _ctx: FusedRolloutCtx<'_, A>,
+        ) -> Option<core::result::Result<(), DeviceError>> {
+            None
+        }
+
+        /// Single-step policy inference during rollout: reads `obs [A, O]` and `term [A, 1]`, updates any recurrent
+        /// state (clearing on `term > 0.5`), and writes `[A, 16]` logits + value into `dec_out`.
+        fn record_infer(
+            &mut self,
+            scope: &Scope,
+            obs: &GpuTensor<f32>,
+            term: &GpuTensor<f32>,
+            dec_out: &mut GpuTensor<f32>,
+        ) -> core::result::Result<(), DeviceError>;
+
+        /// Minibatch forward pass writing `[NB, TB, 16]` `f32` logits + value into `ctx.dec_out`.
+        fn record_forward(
+            &mut self,
+            scope: &Scope,
+            ctx: ForwardCtx<'_, A>,
+        ) -> core::result::Result<(), DeviceError>;
+
+        /// Backward pass from `ctx.gdec`, global gradient-norm clip, and Muon weight update using `ctx.lr`.
+        fn record_backward_and_step(
+            &mut self,
+            scope: &Scope,
+            ctx: BackwardCtx<'_, A>,
+        ) -> core::result::Result<(), DeviceError>;
+
+        /// Exports trained weights as [`PolicyWeights`] when supported (e.g. `MinGru` with `hidden == 32`).
+        fn export_weights(&self, _stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
+            Err(Error::Config(
+                "PolicyWeights export is only supported for MinGru(hidden = 32, obs_dim <= 16)"
+                    .into(),
+            ))
+        }
+
+        /// Debug helper for exporting slot-0 initial recurrent states (`f32` only).
+        #[doc(hidden)]
+        fn debug_slot0_states(&self, _stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 2]> {
+            Err(Error::Config(
+                "debug_slot0_states requires recurrent f32 policy".into(),
+            ))
+        }
+    }
+
+    fn ge(dtype: &str, v: &[usize]) -> Vec<String> {
+        let mut out = Vec::with_capacity(v.len() + 1);
+        out.push(dtype.to_string());
+        out.extend(v.iter().map(ToString::to_string));
+        out
+    }
+
+    fn ge_mma(dtype: &str, tf32: &str, v: &[usize]) -> Vec<String> {
+        let mut out = Vec::with_capacity(v.len() + 2);
+        out.push(dtype.to_string());
+        out.push(tf32.to_string());
+        out.extend(v.iter().map(ToString::to_string));
+        out
+    }
+
+    fn g(v: &[usize]) -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    }
+
+    fn init_shadow<A: Elem>(
+        stream: &Arc<CudaStream>,
+        master: &[f32],
+        shape: &[usize],
+    ) -> Result<GpuTensor<A>> {
+        if A::NEEDS_SHADOW {
+            let data: Vec<A> = master.iter().map(|&v| A::from_f32(v)).collect();
+            tensor_from_host(stream, &data, shape)
+        } else {
+            zeros(stream, shape)
+        }
+    }
+
+    const RBM: usize = 16;
+    const B_BLK: usize = 4;
+
+    /// 2-layer recurrent MinGRU policy (`Encoder -> 2× MinGRU(hidden) -> Decoder`, no biases, Muon optimizer).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MinGru {
+        /// Recurrent hidden width (`32`, `64`, or `128`; default `32`).
+        pub hidden: usize,
+    }
+
+    impl Default for MinGru {
+        fn default() -> Self {
+            Self { hidden: HIDDEN }
+        }
+    }
+
+    impl MinGru {
+        /// Creates a `MinGru` policy with the given hidden width (`32`, `64`, or `128`).
+        #[must_use]
+        pub const fn with_hidden(hidden: usize) -> Self {
+            Self { hidden }
+        }
+    }
+
+    /// Device state for [`MinGru`].
+    pub struct MinGruState<A: Elem> {
+        spec: PolicyBuildSpec,
+        h: usize,
+        tb: usize,
+        tc: usize,
+        dec_r: usize,
+        dec_nr: usize,
+        scale_enc: f32,
+        scale_gru: f32,
+        w_all: GpuTensor<f32>,
+        m_all: GpuTensor<f32>,
+        shadow: GpuTensor<A>,
+        rollout_w: Option<GpuTensor<A>>,
+        h1: GpuTensor<A>,
+        h2: GpuTensor<A>,
+        slot_st1: Vec<GpuTensor<A>>,
+        slot_st2: Vec<GpuTensor<A>>,
+        enc: GpuTensor<A>,
+        hp1: GpuTensor<A>,
+        x1: GpuTensor<A>,
+        hp2: GpuTensor<A>,
+        x2: GpuTensor<A>,
+        gx1: GpuTensor<A>,
+        gx2: GpuTensor<A>,
+        dwe: GpuTensor<f32>,
+        dwg1: [GpuTensor<f32>; 3],
+        dwg2: [GpuTensor<f32>; 3],
+        dwd: GpuTensor<f32>,
+        g_all: GpuTensor<f32>,
+        norm_parts: GpuTensor<f32>,
+    }
+
+    impl<A: Elem> MinGruState<A> {}
+
+    fn init_mingru_weights(seed: u64, h: usize, obs_dim: usize, n_act: usize) -> Vec<f32> {
+        let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        let mut w = vec![0.0_f32; 16 * h * h];
+        let at = |slot: usize, k: usize, j: usize| (slot * h + k) * h + j;
+        let b_enc = core::f32::consts::SQRT_2 / (obs_dim as f32).sqrt();
+        for k in 0..obs_dim {
+            for j in 0..h {
+                w[at(8, k, j)] = rng.uniform_f32(-b_enc, b_enc);
             }
         }
-    }
-    for k in 0..h {
-        for j in 0..=n_act {
-            w[at(12, k, j)] = rng.uniform_f32(-b_gru, b_gru);
+        let b_gru = 1.0 / (h as f32).sqrt();
+        for layer in 0..2 {
+            for k in 0..h {
+                for j in 0..3 * h {
+                    w[at(layer * 4 + j / h, k, j % h)] = rng.uniform_f32(-b_gru, b_gru);
+                }
+            }
         }
-    }
-    w
-}
-
-impl Policy for MinGru {
-    type State<A: Elem> = MinGruState<A>;
-
-    fn build<A: Elem>(
-        &self,
-        stream: &Arc<CudaStream>,
-        spec: PolicyBuildSpec,
-    ) -> Result<Self::State<A>> {
-        let h = self.hidden;
-        if !matches!(h, 32 | 64 | 128) {
-            return Err(Error::Config(format!(
-                "MinGru hidden must be 32, 64, or 128, got {h}"
-            )));
+        for k in 0..h {
+            for j in 0..=n_act {
+                w[at(12, k, j)] = rng.uniform_f32(-b_gru, b_gru);
+            }
         }
-        if spec.obs_stride > h {
-            return Err(Error::Config(format!(
-                "MinGru requires obs_dim ({}, stride {}) <= hidden ({h}); increase MinGru::with_hidden or use Mlp",
-                spec.obs_dim, spec.obs_stride
-            )));
-        }
-        let tb = spec.horizon * B_BLK;
-        let tc = spec.horizon / 4;
-        let dec_r = tb.min(128);
-        let dec_nr = tb / dec_r;
-        let w_host = init_mingru_weights(spec.seed, h, spec.obs_dim, spec.n_actions);
-        let act = || zeros(stream, &[spec.nb, tb, h]);
-        let dw = || zeros(stream, &[spec.ch, h, h]);
-        let mut slot_st1 = Vec::with_capacity(spec.num_slots);
-        let mut slot_st2 = Vec::with_capacity(spec.num_slots);
-        for _ in 0..spec.num_slots {
-            slot_st1.push(zeros(stream, &[spec.agents, h])?);
-            slot_st2.push(zeros(stream, &[spec.agents, h])?);
-        }
-        Ok(MinGruState {
-            spec,
-            h,
-            tb,
-            tc,
-            dec_r,
-            dec_nr,
-            scale_enc: (h as f32 / spec.obs_dim as f32).sqrt(),
-            scale_gru: 3.0_f32.sqrt(),
-            w_all: tensor_from_host(stream, &w_host, &[16, h, h])?,
-            m_all: zeros(stream, &[16, h, h])?,
-            shadow: init_shadow(stream, &w_host, &[16, h, h])?,
-            rollout_w: if spec.async_rollout {
-                Some(zeros(stream, &[16, h, h])?)
-            } else {
-                None
-            },
-            h1: zeros(stream, &[spec.agents, h])?,
-            h2: zeros(stream, &[spec.agents, h])?,
-            slot_st1,
-            slot_st2,
-            enc: act()?,
-            hp1: act()?,
-            x1: act()?,
-            hp2: act()?,
-            x2: act()?,
-            gx1: act()?,
-            gx2: act()?,
-            dwe: zeros(stream, &[spec.ch, spec.obs_stride, h])?,
-            dwg1: [dw()?, dw()?, dw()?],
-            dwg2: [dw()?, dw()?, dw()?],
-            dwd: zeros(stream, &[spec.ch, h, ROW])?,
-            g_all: zeros(stream, &[8, h, h])?,
-            norm_parts: zeros(stream, &[8, h / 4])?,
-        })
-    }
-}
-
-impl<A: Elem> PolicyState<A> for MinGruState<A> {
-    fn record_sync_rollout_weights(
-        &mut self,
-        scope: &Scope,
-    ) -> core::result::Result<(), DeviceError> {
-        let Some(dst) = &mut self.rollout_w else {
-            return Ok(());
-        };
-        let src = A::active_weights(&self.w_all, &self.shadow);
-        // SAFETY: both `dst` and `src` have shape `[16, h, h]`.
-        let op = unsafe { copy_w_all(dst.partition([1, self.h, self.h]), src) };
-        scope.record(op.generics(ge(A::TILE_NAME, &[self.h])))?;
-        Ok(())
+        w
     }
 
-    fn record_save_rollout_state(
-        &mut self,
-        scope: &Scope,
-        slot_idx: usize,
-    ) -> core::result::Result<(), DeviceError> {
-        // SAFETY: `slot_st1`/`slot_st2` and `h1`/`h2` have shape `[agents, h]` with `agents % RBM == 0`.
-        unsafe {
-            scope.record(
-                copy_row(
-                    (&mut self.slot_st1[slot_idx]).partition([RBM, self.h]),
-                    &self.h1,
+    impl Policy for MinGru {
+        type State<A: Elem> = MinGruState<A>;
+
+        fn build<A: Elem>(
+            &self,
+            stream: &Arc<CudaStream>,
+            spec: PolicyBuildSpec,
+        ) -> Result<Self::State<A>> {
+            let h = self.hidden;
+            if !matches!(h, 32 | 64 | 128) {
+                return Err(Error::Config(format!(
+                    "MinGru hidden must be 32, 64, or 128, got {h}"
+                )));
+            }
+            if spec.obs_stride > h {
+                return Err(Error::Config(format!(
+                    "MinGru requires obs_dim ({}, stride {}) <= hidden ({h}); increase MinGru::with_hidden or use Mlp",
+                    spec.obs_dim, spec.obs_stride
+                )));
+            }
+            let tb = spec.horizon * B_BLK;
+            let tc = spec.horizon / 4;
+            let dec_r = tb.min(128);
+            let dec_nr = tb / dec_r;
+            let w_host = init_mingru_weights(spec.seed, h, spec.obs_dim, spec.n_actions);
+            let act = || zeros(stream, &[spec.nb, tb, h]);
+            let dw = || zeros(stream, &[spec.ch, h, h]);
+            let mut slot_st1 = Vec::with_capacity(spec.num_slots);
+            let mut slot_st2 = Vec::with_capacity(spec.num_slots);
+            for _ in 0..spec.num_slots {
+                slot_st1.push(zeros(stream, &[spec.agents, h])?);
+                slot_st2.push(zeros(stream, &[spec.agents, h])?);
+            }
+            Ok(MinGruState {
+                spec,
+                h,
+                tb,
+                tc,
+                dec_r,
+                dec_nr,
+                scale_enc: (h as f32 / spec.obs_dim as f32).sqrt(),
+                scale_gru: 3.0_f32.sqrt(),
+                w_all: tensor_from_host(stream, &w_host, &[16, h, h])?,
+                m_all: zeros(stream, &[16, h, h])?,
+                shadow: init_shadow(stream, &w_host, &[16, h, h])?,
+                rollout_w: if spec.async_rollout {
+                    Some(zeros(stream, &[16, h, h])?)
+                } else {
+                    None
+                },
+                h1: zeros(stream, &[spec.agents, h])?,
+                h2: zeros(stream, &[spec.agents, h])?,
+                slot_st1,
+                slot_st2,
+                enc: act()?,
+                hp1: act()?,
+                x1: act()?,
+                hp2: act()?,
+                x2: act()?,
+                gx1: act()?,
+                gx2: act()?,
+                dwe: zeros(stream, &[spec.ch, spec.obs_stride, h])?,
+                dwg1: [dw()?, dw()?, dw()?],
+                dwg2: [dw()?, dw()?, dw()?],
+                dwd: zeros(stream, &[spec.ch, h, ROW])?,
+                g_all: zeros(stream, &[8, h, h])?,
+                norm_parts: zeros(stream, &[8, h / 4])?,
+            })
+        }
+    }
+
+    impl<A: Elem> PolicyState<A> for MinGruState<A> {
+        fn record_sync_rollout_weights(
+            &mut self,
+            scope: &Scope,
+        ) -> core::result::Result<(), DeviceError> {
+            let Some(dst) = &mut self.rollout_w else {
+                return Ok(());
+            };
+            let src = A::active_weights(&self.w_all, &self.shadow);
+            // SAFETY: both `dst` and `src` have shape `[16, h, h]`.
+            let op = unsafe { copy_w_all(dst.partition([1, self.h, self.h]), src) };
+            scope.record(op.generics(ge(A::TILE_NAME, &[self.h])))?;
+            Ok(())
+        }
+
+        fn record_save_rollout_state(
+            &mut self,
+            scope: &Scope,
+            slot_idx: usize,
+        ) -> core::result::Result<(), DeviceError> {
+            // SAFETY: `slot_st1`/`slot_st2` and `h1`/`h2` have shape `[agents, h]` with `agents % RBM == 0`.
+            unsafe {
+                scope.record(
+                    copy_row(
+                        (&mut self.slot_st1[slot_idx]).partition([RBM, self.h]),
+                        &self.h1,
+                    )
+                    .generics(ge(A::TILE_NAME, &[RBM, self.h])),
+                )?;
+                scope.record(
+                    copy_row(
+                        (&mut self.slot_st2[slot_idx]).partition([RBM, self.h]),
+                        &self.h2,
+                    )
+                    .generics(ge(A::TILE_NAME, &[RBM, self.h])),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn uses_fused_rollout(&self) -> bool {
+            self.spec.n_actions == 2
+                && !self.spec.uses_action_mask
+                && self.spec.obs_stride == ROW
+                && self.h == HIDDEN
+        }
+
+        fn record_fused_rollout_step(
+            &mut self,
+            scope: &Scope,
+            ctx: FusedRolloutCtx<'_, A>,
+        ) -> Option<core::result::Result<(), DeviceError>> {
+            if !self.uses_fused_rollout() {
+                return None;
+            }
+            let bg = RBM / B_BLK;
+            let w = self
+                .rollout_w
+                .as_ref()
+                .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
+            // SAFETY: validated `agents % RBM == 0`, `obs_stride == ROW == 16`, `h == 32`, `n_actions == 2`.
+            let res = unsafe {
+                scope.record(
+                    policy_step_bin(
+                        ctx.slot_obs.partition([bg, self.tb, ROW]),
+                        ctx.slot_aux.partition([bg, self.tb, 8]),
+                        ctx.slot_term.partition([bg, self.tb, 1]),
+                        ctx.act.partition([RBM, 1]),
+                        ctx.pst.partition([RBM, 8]),
+                        (&mut self.h1).partition([RBM, self.h]),
+                        (&mut self.h2).partition([RBM, self.h]),
+                        ctx.obs,
+                        ctx.rew,
+                        ctx.term,
+                        ctx.trunc,
+                        ctx.mask,
+                        w,
+                        ctx.t,
+                    )
+                    .generics(ge_mma(
+                        A::TILE_NAME,
+                        A::TF32,
+                        &[RBM, bg, B_BLK, self.tb, self.h, ROW, ROW],
+                    ))
+                    .compile_options(CompileOptions::new().occupancy(A::POL_OCC)),
                 )
-                .generics(ge(A::TILE_NAME, &[RBM, self.h])),
-            )?;
-            scope.record(
-                copy_row(
-                    (&mut self.slot_st2[slot_idx]).partition([RBM, self.h]),
-                    &self.h2,
-                )
-                .generics(ge(A::TILE_NAME, &[RBM, self.h])),
-            )?;
+            };
+            Some(res.map(|_| ()))
         }
-        Ok(())
-    }
 
-    fn uses_fused_rollout(&self) -> bool {
-        self.spec.n_actions == 2
-            && !self.spec.uses_action_mask
-            && self.spec.obs_stride == ROW
-            && self.h == HIDDEN
-    }
-
-    fn record_fused_rollout_step(
-        &mut self,
-        scope: &Scope,
-        ctx: FusedRolloutCtx<'_, A>,
-    ) -> Option<core::result::Result<(), DeviceError>> {
-        if !self.uses_fused_rollout() {
-            return None;
-        }
-        let bg = RBM / B_BLK;
-        let w = self
-            .rollout_w
-            .as_ref()
-            .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
-        // SAFETY: validated `agents % RBM == 0`, `obs_stride == ROW == 16`, `h == 32`, `n_actions == 2`.
-        let res = unsafe {
-            scope.record(
-                policy_step_bin(
-                    ctx.slot_obs.partition([bg, self.tb, ROW]),
-                    ctx.slot_aux.partition([bg, self.tb, 8]),
-                    ctx.slot_term.partition([bg, self.tb, 1]),
-                    ctx.act.partition([RBM, 1]),
-                    ctx.pst.partition([RBM, 8]),
+        fn record_infer(
+            &mut self,
+            scope: &Scope,
+            obs: &GpuTensor<f32>,
+            term: &GpuTensor<f32>,
+            dec_out: &mut GpuTensor<f32>,
+        ) -> core::result::Result<(), DeviceError> {
+            let w = self
+                .rollout_w
+                .as_ref()
+                .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
+            // SAFETY: `agents % RBM == 0`, `obs` is `[agents, obs_stride]`, `h1`/`h2` are `[agents, h]`, `w` is `[16, h, h]`.
+            let op = unsafe {
+                mingru_infer(
+                    dec_out.partition([RBM, ROW]),
                     (&mut self.h1).partition([RBM, self.h]),
                     (&mut self.h2).partition([RBM, self.h]),
-                    ctx.obs,
-                    ctx.rew,
-                    ctx.term,
-                    ctx.trunc,
-                    ctx.mask,
+                    obs,
+                    term,
                     w,
-                    ctx.t,
                 )
                 .generics(ge_mma(
                     A::TILE_NAME,
                     A::TF32,
-                    &[RBM, bg, B_BLK, self.tb, self.h, ROW, ROW],
-                ))
-                .compile_options(CompileOptions::new().occupancy(A::POL_OCC)),
-            )
-        };
-        Some(res.map(|_| ()))
-    }
-
-    fn record_infer(
-        &mut self,
-        scope: &Scope,
-        obs: &GpuTensor<f32>,
-        term: &GpuTensor<f32>,
-        dec_out: &mut GpuTensor<f32>,
-    ) -> core::result::Result<(), DeviceError> {
-        let w = self
-            .rollout_w
-            .as_ref()
-            .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
-        // SAFETY: `agents % RBM == 0`, `obs` is `[agents, obs_stride]`, `h1`/`h2` are `[agents, h]`, `w` is `[16, h, h]`.
-        let op = unsafe {
-            mingru_infer(
-                dec_out.partition([RBM, ROW]),
-                (&mut self.h1).partition([RBM, self.h]),
-                (&mut self.h2).partition([RBM, self.h]),
-                obs,
-                term,
-                w,
-            )
-            .generics(ge_mma(
-                A::TILE_NAME,
-                A::TF32,
-                &[RBM, self.h, self.spec.obs_stride],
-            ))
-        };
-        if self.h == HIDDEN {
-            scope.record(op.compile_options(CompileOptions::new().occupancy(A::POL_OCC)))?;
-        } else {
-            scope.record(op)?;
-        }
-        Ok(())
-    }
-
-    fn record_forward(
-        &mut self,
-        scope: &Scope,
-        ctx: ForwardCtx<'_, A>,
-    ) -> core::result::Result<(), DeviceError> {
-        let w = A::active_weights(&self.w_all, &self.shadow);
-        let st1 = &self.slot_st1[ctx.slot_idx];
-        let st2 = &self.slot_st2[ctx.slot_idx];
-        let occ2 = || CompileOptions::new().occupancy(2);
-        // SAFETY: all tensor shapes match `MinGru::build` and `PolicyBuildSpec` tiling contracts.
-        unsafe {
-            let op1 = enc_gru1_fwd(
-                (&mut self.enc).partition([1, self.tb, self.h]),
-                (&mut self.hp1).partition([1, self.tb, self.h]),
-                (&mut self.x1).partition([1, self.tb, self.h]),
-                ctx.slot_obs,
-                ctx.slot_term,
-                st1,
-                w,
-                ctx.a0b,
-            )
-            .generics(ge_mma(
-                A::TILE_NAME,
-                A::TF32,
-                &[B_BLK, self.tb, self.tc, self.h, self.spec.obs_stride],
-            ));
-            if self.h == HIDDEN {
-                scope.record(op1.compile_options(occ2()))?;
-            } else {
-                scope.record(op1)?;
-            }
-
-            let op2 = gru2_fwd(
-                (&mut self.hp2).partition([1, self.tb, self.h]),
-                (&mut self.x2).partition([1, self.tb, self.h]),
-                &self.x1,
-                ctx.slot_term,
-                st2,
-                w,
-                ctx.a0b,
-            )
-            .generics(ge_mma(
-                A::TILE_NAME,
-                A::TF32,
-                &[B_BLK, self.tb, self.tc, self.h],
-            ));
-            if self.h == HIDDEN {
-                scope.record(op2.compile_options(occ2()))?;
-            } else {
-                scope.record(op2)?;
-            }
-
-            scope.record(
-                dec_fwd(ctx.dec_out.partition([1, self.tb, ROW]), &self.x2, w).generics(ge_mma(
-                    A::TILE_NAME,
-                    A::TF32,
-                    &[self.tb, self.dec_r, self.dec_nr, self.h],
-                )),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn record_backward_and_step(
-        &mut self,
-        scope: &Scope,
-        ctx: BackwardCtx<'_, A>,
-    ) -> core::result::Result<(), DeviceError> {
-        let ni = self.spec.nb / self.spec.ch;
-        let occ2 = || CompileOptions::new().occupancy(2);
-        let w = A::active_weights(&self.w_all, &self.shadow);
-        // SAFETY: all tensor shapes match `MinGru::build` and `PolicyBuildSpec` tiling contracts.
-        unsafe {
-            let dec_bwd_op = dec_bwd(
-                (&mut self.gx2).partition([ni, self.tb, self.h]),
-                (&mut self.dwd).partition([1, self.h, ROW]),
-                ctx.gdec,
-                &self.x2,
-                w,
-            )
-            .generics(ge_mma(
-                A::TILE_NAME,
-                A::TF32,
-                &[self.tb, self.dec_r, self.dec_nr, self.h, ni],
-            ));
-            if self.h == HIDDEN
-                && let Some(occ) = A::DEC_BWD_OCC
-            {
-                scope.record(dec_bwd_op.compile_options(CompileOptions::new().occupancy(occ)))?;
-            } else {
-                scope.record(dec_bwd_op)?;
-            }
-
-            let [d2h, d2g, d2p] = &mut self.dwg2;
-            let op_g2 = gru2_bwd_fused(
-                (&mut self.gx1).partition([ni, self.tb, self.h]),
-                d2h.partition([1, self.h, self.h]),
-                d2g.partition([1, self.h, self.h]),
-                d2p.partition([1, self.h, self.h]),
-                &self.gx2,
-                &self.x1,
-                &self.hp2,
-                ctx.slot_term,
-                w,
-                ctx.a0b,
-            )
-            .generics(ge_mma(
-                A::TILE_NAME,
-                A::TF32,
-                &[B_BLK, self.tb, self.tc, self.h, ni],
-            ));
-            if self.h == HIDDEN {
-                scope.record(op_g2.compile_options(occ2()))?;
-            } else {
-                scope.record(op_g2)?;
-            }
-
-            let [d1h, d1g, d1p] = &mut self.dwg1;
-            let op_g1 = gru1_enc_bwd_fused(
-                d1h.partition([1, self.h, self.h]),
-                d1g.partition([1, self.h, self.h]),
-                d1p.partition([1, self.h, self.h]),
-                (&mut self.dwe).partition([1, self.spec.obs_stride, self.h]),
-                &self.gx1,
-                &self.enc,
-                &self.hp1,
-                ctx.slot_obs,
-                ctx.slot_term,
-                w,
-                ctx.a0b,
-                self.spec.obs_dim as i32,
-            )
-            .generics(ge_mma(
-                A::TILE_NAME,
-                A::TF32,
-                &[B_BLK, self.tb, self.tc, self.h, self.spec.obs_stride, ni],
-            ));
-            if self.h == HIDDEN {
-                scope.record(op_g1.compile_options(occ2()))?;
-            } else {
-                scope.record(op_g1)?;
-            }
-
-            let ([d1h, d1g, d1p], [d2h, d2g, d2p]) = (&self.dwg1, &self.dwg2);
-            scope.record(
-                reduce_all_grads(
-                    (&mut self.g_all).partition([1, 4, self.h]),
-                    (&mut self.norm_parts).partition([1, 1]),
-                    d1h,
-                    d1g,
-                    d1p,
-                    d2h,
-                    d2g,
-                    d2p,
-                    &self.dwe,
-                    &self.dwd,
-                )
-                .generics(g(&[
-                    self.spec.ch,
-                    self.spec.ch / 64,
-                    self.h,
-                    self.spec.obs_stride,
-                ])),
-            )?;
-
-            scope.record(
-                muon_step_all(
-                    (&mut self.w_all).partition([4, self.h, self.h]),
-                    (&mut self.m_all).partition([4, self.h, self.h]),
-                    (&mut self.shadow).partition([4, self.h, self.h]),
-                    &self.g_all,
-                    &self.norm_parts,
-                    ctx.lr,
-                    self.spec.max_grad_norm,
-                    self.scale_gru,
-                    self.scale_enc,
-                    self.spec.momentum,
-                )
-                .generics(ge_mma(A::TILE_NAME, A::TF32, &[self.h, self.h / 4])),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn export_weights(&self, stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
-        if self.h != HIDDEN || self.spec.obs_stride != ROW {
-            return Err(Error::Config(format!(
-                "PolicyWeights export requires MinGru(hidden = {HIDDEN}, obs_dim <= {ROW}), got hidden = {}, obs_dim = {}",
-                self.h, self.spec.obs_dim
-            )));
-        }
-        let w = tensor_to_host(&self.w_all, stream)?;
-        let at = |slot: usize, k: usize, j: usize| w[(slot * HIDDEN + k) * HIDDEN + j];
-        let enc = (0..16)
-            .flat_map(|k| (0..HIDDEN).map(move |j| at(8, k, j)))
-            .collect();
-        let gru = (0..2)
-            .flat_map(|layer| (0..HIDDEN).map(move |k| (layer, k)))
-            .flat_map(|(layer, k)| {
-                (0..128).map(move |j| {
-                    if j < 3 * HIDDEN {
-                        at(layer * 4 + j / HIDDEN, k, j % HIDDEN)
-                    } else {
-                        0.0
-                    }
-                })
-            })
-            .collect();
-        let dec = (0..HIDDEN)
-            .flat_map(|k| (0..16).map(move |j| at(12, k, j)))
-            .collect();
-        PolicyWeights::new(enc, gru, dec)
-    }
-
-    fn debug_slot0_states(&self, stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 2]> {
-        if A::NEEDS_SHADOW {
-            return Err(Error::Config(
-                "debug_slot0_states requires Precision::Fp32".into(),
-            ));
-        }
-        let st1_any: &dyn core::any::Any = &self.slot_st1[0];
-        let st2_any: &dyn core::any::Any = &self.slot_st2[0];
-        let (Some(s1), Some(s2)) = (
-            st1_any.downcast_ref::<GpuTensor<f32>>(),
-            st2_any.downcast_ref::<GpuTensor<f32>>(),
-        ) else {
-            return Err(Error::Config("expected f32 recurrent states".into()));
-        };
-        Ok([tensor_to_host(s1, stream)?, tensor_to_host(s2, stream)?])
-    }
-}
-
-/// 2-layer feedforward SiLU MLP policy (`obs -> H -> H -> 16`, no biases, Muon optimizer).
-///
-/// Faster than [`MinGru`] on Markov environments that don't need recurrence, and supports any `obs_dim` in `1..=128`
-/// regardless of `hidden`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Mlp {
-    /// Hidden width for both layers (`32`, `64`, or `128`; default `64`).
-    pub hidden: usize,
-}
-
-impl Default for Mlp {
-    fn default() -> Self {
-        Self { hidden: 64 }
-    }
-}
-
-impl Mlp {
-    /// Creates an `Mlp` policy with the given hidden width (`32`, `64`, or `128`).
-    #[must_use]
-    pub const fn with_hidden(hidden: usize) -> Self {
-        Self { hidden }
-    }
-}
-
-/// Device state for [`Mlp`].
-pub struct MlpState<A: Elem> {
-    spec: PolicyBuildSpec,
-    h: usize,
-    tb: usize,
-    r: usize,
-    nr: usize,
-    scale_w1: f32,
-    w1: GpuTensor<f32>,
-    w2: GpuTensor<f32>,
-    w3: GpuTensor<f32>,
-    m1: GpuTensor<f32>,
-    m2: GpuTensor<f32>,
-    m3: GpuTensor<f32>,
-    sh1: GpuTensor<A>,
-    sh2: GpuTensor<A>,
-    sh3: GpuTensor<A>,
-    rollout_w: Option<[GpuTensor<A>; 3]>,
-    z1: GpuTensor<A>,
-    z2: GpuTensor<A>,
-    dw1: GpuTensor<f32>,
-    dw2: GpuTensor<f32>,
-    dw3: GpuTensor<f32>,
-    g1: GpuTensor<f32>,
-    g2: GpuTensor<f32>,
-    g3: GpuTensor<f32>,
-    n1: GpuTensor<f32>,
-    n2: GpuTensor<f32>,
-    n3: GpuTensor<f32>,
-}
-
-impl Policy for Mlp {
-    type State<A: Elem> = MlpState<A>;
-
-    fn build<A: Elem>(
-        &self,
-        stream: &Arc<CudaStream>,
-        spec: PolicyBuildSpec,
-    ) -> Result<Self::State<A>> {
-        let h = self.hidden;
-        if !matches!(h, 32 | 64 | 128) {
-            return Err(Error::Config(format!(
-                "Mlp hidden must be 32, 64, or 128, got {h}"
-            )));
-        }
-        let o = spec.obs_stride;
-        let tb = spec.horizon * B_BLK;
-        let r = tb.min(128);
-        let nr = tb / r;
-        let mut rng = Xoshiro256PlusPlus::seed_from_u64(spec.seed);
-        let mut w1_h = vec![0.0_f32; o * h];
-        let b1 = core::f32::consts::SQRT_2 / (spec.obs_dim as f32).sqrt();
-        for k in 0..spec.obs_dim {
-            for j in 0..h {
-                w1_h[k * h + j] = rng.uniform_f32(-b1, b1);
-            }
-        }
-        let b2 = core::f32::consts::SQRT_2 / (h as f32).sqrt();
-        let w2_h: Vec<f32> = (0..h * h).map(|_| rng.uniform_f32(-b2, b2)).collect();
-        let b3 = 1.0 / (h as f32).sqrt();
-        let mut w3_h = vec![0.0_f32; h * ROW];
-        for k in 0..h {
-            for j in 0..=spec.n_actions {
-                w3_h[k * ROW + j] = rng.uniform_f32(-b3, b3);
-            }
-        }
-        let rollout_w = if spec.async_rollout {
-            Some([
-                zeros(stream, &[o, h])?,
-                zeros(stream, &[h, h])?,
-                zeros(stream, &[h, ROW])?,
-            ])
-        } else {
-            None
-        };
-        Ok(MlpState {
-            spec,
-            h,
-            tb,
-            r,
-            nr,
-            scale_w1: (h as f32 / spec.obs_dim as f32).sqrt().max(1.0),
-            w1: tensor_from_host(stream, &w1_h, &[o, h])?,
-            w2: tensor_from_host(stream, &w2_h, &[h, h])?,
-            w3: tensor_from_host(stream, &w3_h, &[h, ROW])?,
-            m1: zeros(stream, &[o, h])?,
-            m2: zeros(stream, &[h, h])?,
-            m3: zeros(stream, &[h, ROW])?,
-            sh1: init_shadow(stream, &w1_h, &[o, h])?,
-            sh2: init_shadow(stream, &w2_h, &[h, h])?,
-            sh3: init_shadow(stream, &w3_h, &[h, ROW])?,
-            rollout_w,
-            z1: zeros(stream, &[spec.nb, tb, h])?,
-            z2: zeros(stream, &[spec.nb, tb, h])?,
-            dw1: zeros(stream, &[spec.ch, o, h])?,
-            dw2: zeros(stream, &[spec.ch, h, h])?,
-            dw3: zeros(stream, &[spec.ch, h, ROW])?,
-            g1: zeros(stream, &[o, h])?,
-            g2: zeros(stream, &[h, h])?,
-            g3: zeros(stream, &[h, ROW])?,
-            n1: zeros(stream, &[o / 4])?,
-            n2: zeros(stream, &[h / 4])?,
-            n3: zeros(stream, &[h / 4])?,
-        })
-    }
-}
-
-impl<A: Elem> PolicyState<A> for MlpState<A> {
-    fn record_sync_rollout_weights(
-        &mut self,
-        scope: &Scope,
-    ) -> core::result::Result<(), DeviceError> {
-        let Some([rw1, rw2, rw3]) = &mut self.rollout_w else {
-            return Ok(());
-        };
-        let a1 = A::active_weights(&self.w1, &self.sh1);
-        let a2 = A::active_weights(&self.w2, &self.sh2);
-        let a3 = A::active_weights(&self.w3, &self.sh3);
-        // SAFETY: `o`, `h`, and `ROW` are multiples of `16`, matching `copy_row` partitions.
-        unsafe {
-            scope.record(
-                copy_row(rw1.partition([16, self.h]), a1).generics(ge(A::TILE_NAME, &[16, self.h])),
-            )?;
-            scope.record(
-                copy_row(rw2.partition([16, self.h]), a2).generics(ge(A::TILE_NAME, &[16, self.h])),
-            )?;
-            scope.record(
-                copy_row(rw3.partition([16, ROW]), a3).generics(ge(A::TILE_NAME, &[16, ROW])),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn record_infer(
-        &mut self,
-        scope: &Scope,
-        obs: &GpuTensor<f32>,
-        _term: &GpuTensor<f32>,
-        dec_out: &mut GpuTensor<f32>,
-    ) -> core::result::Result<(), DeviceError> {
-        let (w1, w2, w3) = match &self.rollout_w {
-            Some([rw1, rw2, rw3]) => (rw1, rw2, rw3),
-            None => (
-                A::active_weights(&self.w1, &self.sh1),
-                A::active_weights(&self.w2, &self.sh2),
-                A::active_weights(&self.w3, &self.sh3),
-            ),
-        };
-        // SAFETY: `agents % RBM == 0` and weights have shapes `[O, H]`, `[H, H]`, `[H, 16]`.
-        unsafe {
-            scope.record(
-                mlp_infer(dec_out.partition([RBM, ROW]), obs, w1, w2, w3).generics(ge_mma(
-                    A::TILE_NAME,
-                    A::TF32,
                     &[RBM, self.h, self.spec.obs_stride],
-                )),
-            )?;
+                ))
+            };
+            if self.h == HIDDEN {
+                scope.record(op.compile_options(CompileOptions::new().occupancy(A::POL_OCC)))?;
+            } else {
+                scope.record(op)?;
+            }
+            Ok(())
         }
-        Ok(())
-    }
 
-    fn record_forward(
-        &mut self,
-        scope: &Scope,
-        ctx: ForwardCtx<'_, A>,
-    ) -> core::result::Result<(), DeviceError> {
-        let w1 = A::active_weights(&self.w1, &self.sh1);
-        let w2 = A::active_weights(&self.w2, &self.sh2);
-        let w3 = A::active_weights(&self.w3, &self.sh3);
-        // SAFETY: tensor shapes match `Mlp::build` and `PolicyBuildSpec` contracts.
-        unsafe {
-            scope.record(
-                mlp_fwd(
-                    (&mut self.z1).partition([1, self.tb, self.h]),
-                    (&mut self.z2).partition([1, self.tb, self.h]),
-                    ctx.dec_out.partition([1, self.tb, ROW]),
+        fn record_forward(
+            &mut self,
+            scope: &Scope,
+            ctx: ForwardCtx<'_, A>,
+        ) -> core::result::Result<(), DeviceError> {
+            let w = A::active_weights(&self.w_all, &self.shadow);
+            let st1 = &self.slot_st1[ctx.slot_idx];
+            let st2 = &self.slot_st2[ctx.slot_idx];
+            let occ2 = || CompileOptions::new().occupancy(2);
+            // SAFETY: all tensor shapes match `MinGru::build` and `PolicyBuildSpec` tiling contracts.
+            unsafe {
+                let op1 = enc_gru1_fwd(
+                    (&mut self.enc).partition([1, self.tb, self.h]),
+                    (&mut self.hp1).partition([1, self.tb, self.h]),
+                    (&mut self.x1).partition([1, self.tb, self.h]),
                     ctx.slot_obs,
-                    w1,
-                    w2,
-                    w3,
+                    ctx.slot_term,
+                    st1,
+                    w,
                     ctx.a0b,
                 )
                 .generics(ge_mma(
                     A::TILE_NAME,
                     A::TF32,
-                    &[self.tb, self.r, self.nr, self.h, self.spec.obs_stride],
-                )),
-            )?;
-        }
-        Ok(())
-    }
+                    &[B_BLK, self.tb, self.tc, self.h, self.spec.obs_stride],
+                ));
+                if self.h == HIDDEN {
+                    scope.record(op1.compile_options(occ2()))?;
+                } else {
+                    scope.record(op1)?;
+                }
 
-    fn record_backward_and_step(
-        &mut self,
-        scope: &Scope,
-        ctx: BackwardCtx<'_, A>,
-    ) -> core::result::Result<(), DeviceError> {
-        let ni = self.spec.nb / self.spec.ch;
-        let o = self.spec.obs_stride;
-        let w2 = A::active_weights(&self.w2, &self.sh2);
-        let w3 = A::active_weights(&self.w3, &self.sh3);
-        let nc = self.spec.ch / 64;
-        let (n1, n2, n3) = (o / 4, self.h / 4, self.h / 4);
-        let muon_gen = |m: usize, n: usize| {
-            let tall = if m > n { "true" } else { "false" };
-            vec![
-                A::TILE_NAME.into(),
-                A::TF32.into(),
-                m.to_string(),
-                n.to_string(),
-                n1.to_string(),
-                n2.to_string(),
-                n3.to_string(),
-                tall.into(),
-            ]
-        };
-        // SAFETY: tensor shapes match `Mlp::build` and `PolicyBuildSpec` contracts.
-        unsafe {
-            scope.record(
-                mlp_bwd(
-                    (&mut self.dw1).partition([1, o, self.h]),
-                    (&mut self.dw2).partition([1, self.h, self.h]),
-                    (&mut self.dw3).partition([1, self.h, ROW]),
+                let op2 = gru2_fwd(
+                    (&mut self.hp2).partition([1, self.tb, self.h]),
+                    (&mut self.x2).partition([1, self.tb, self.h]),
+                    &self.x1,
+                    ctx.slot_term,
+                    st2,
+                    w,
+                    ctx.a0b,
+                )
+                .generics(ge_mma(
+                    A::TILE_NAME,
+                    A::TF32,
+                    &[B_BLK, self.tb, self.tc, self.h],
+                ));
+                if self.h == HIDDEN {
+                    scope.record(op2.compile_options(occ2()))?;
+                } else {
+                    scope.record(op2)?;
+                }
+
+                scope.record(
+                    dec_fwd(ctx.dec_out.partition([1, self.tb, ROW]), &self.x2, w).generics(
+                        ge_mma(
+                            A::TILE_NAME,
+                            A::TF32,
+                            &[self.tb, self.dec_r, self.dec_nr, self.h],
+                        ),
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn record_backward_and_step(
+            &mut self,
+            scope: &Scope,
+            ctx: BackwardCtx<'_, A>,
+        ) -> core::result::Result<(), DeviceError> {
+            let ni = self.spec.nb / self.spec.ch;
+            let occ2 = || CompileOptions::new().occupancy(2);
+            let w = A::active_weights(&self.w_all, &self.shadow);
+            // SAFETY: all tensor shapes match `MinGru::build` and `PolicyBuildSpec` tiling contracts.
+            unsafe {
+                let dec_bwd_op = dec_bwd(
+                    (&mut self.gx2).partition([ni, self.tb, self.h]),
+                    (&mut self.dwd).partition([1, self.h, ROW]),
                     ctx.gdec,
-                    &self.z1,
-                    &self.z2,
+                    &self.x2,
+                    w,
+                )
+                .generics(ge_mma(
+                    A::TILE_NAME,
+                    A::TF32,
+                    &[self.tb, self.dec_r, self.dec_nr, self.h, ni],
+                ));
+                if self.h == HIDDEN
+                    && let Some(occ) = A::DEC_BWD_OCC
+                {
+                    scope
+                        .record(dec_bwd_op.compile_options(CompileOptions::new().occupancy(occ)))?;
+                } else {
+                    scope.record(dec_bwd_op)?;
+                }
+
+                let [d2h, d2g, d2p] = &mut self.dwg2;
+                let op_g2 = gru2_bwd_fused(
+                    (&mut self.gx1).partition([ni, self.tb, self.h]),
+                    d2h.partition([1, self.h, self.h]),
+                    d2g.partition([1, self.h, self.h]),
+                    d2p.partition([1, self.h, self.h]),
+                    &self.gx2,
+                    &self.x1,
+                    &self.hp2,
+                    ctx.slot_term,
+                    w,
+                    ctx.a0b,
+                )
+                .generics(ge_mma(
+                    A::TILE_NAME,
+                    A::TF32,
+                    &[B_BLK, self.tb, self.tc, self.h, ni],
+                ));
+                if self.h == HIDDEN {
+                    scope.record(op_g2.compile_options(occ2()))?;
+                } else {
+                    scope.record(op_g2)?;
+                }
+
+                let [d1h, d1g, d1p] = &mut self.dwg1;
+                let op_g1 = gru1_enc_bwd_fused(
+                    d1h.partition([1, self.h, self.h]),
+                    d1g.partition([1, self.h, self.h]),
+                    d1p.partition([1, self.h, self.h]),
+                    (&mut self.dwe).partition([1, self.spec.obs_stride, self.h]),
+                    &self.gx1,
+                    &self.enc,
+                    &self.hp1,
                     ctx.slot_obs,
-                    w2,
-                    w3,
+                    ctx.slot_term,
+                    w,
                     ctx.a0b,
                     self.spec.obs_dim as i32,
                 )
                 .generics(ge_mma(
                     A::TILE_NAME,
                     A::TF32,
-                    &[self.tb, self.r, self.nr, self.h, o, ni],
-                )),
-            )?;
-            scope.record(
-                mlp_reduce_mat(
-                    (&mut self.g1).partition([4, self.h]),
-                    (&mut self.n1).partition([1]),
-                    &self.dw1,
-                )
-                .generics(g(&[self.spec.ch, nc, o, self.h])),
-            )?;
-            scope.record(
-                mlp_reduce_mat(
-                    (&mut self.g2).partition([4, self.h]),
-                    (&mut self.n2).partition([1]),
-                    &self.dw2,
-                )
-                .generics(g(&[self.spec.ch, nc, self.h, self.h])),
-            )?;
-            scope.record(
-                mlp_reduce_mat(
-                    (&mut self.g3).partition([4, ROW]),
-                    (&mut self.n3).partition([1]),
-                    &self.dw3,
-                )
-                .generics(g(&[self.spec.ch, nc, self.h, ROW])),
-            )?;
-            scope.record(
-                mlp_muon_mat(
-                    (&mut self.w1).partition([o, self.h]),
-                    (&mut self.m1).partition([o, self.h]),
-                    (&mut self.sh1).partition([o, self.h]),
-                    &self.g1,
-                    &self.n1,
-                    &self.n2,
-                    &self.n3,
-                    ctx.lr,
-                    self.spec.max_grad_norm,
-                    self.scale_w1,
-                    self.spec.momentum,
-                )
-                .generics(muon_gen(o, self.h)),
-            )?;
-            scope.record(
-                mlp_muon_mat(
-                    (&mut self.w2).partition([self.h, self.h]),
-                    (&mut self.m2).partition([self.h, self.h]),
-                    (&mut self.sh2).partition([self.h, self.h]),
-                    &self.g2,
-                    &self.n1,
-                    &self.n2,
-                    &self.n3,
-                    ctx.lr,
-                    self.spec.max_grad_norm,
-                    1.0,
-                    self.spec.momentum,
-                )
-                .generics(muon_gen(self.h, self.h)),
-            )?;
-            scope.record(
-                mlp_muon_mat(
-                    (&mut self.w3).partition([self.h, ROW]),
-                    (&mut self.m3).partition([self.h, ROW]),
-                    (&mut self.sh3).partition([self.h, ROW]),
-                    &self.g3,
-                    &self.n1,
-                    &self.n2,
-                    &self.n3,
-                    ctx.lr,
-                    self.spec.max_grad_norm,
-                    1.0,
-                    self.spec.momentum,
-                )
-                .generics(muon_gen(self.h, ROW)),
-            )?;
+                    &[B_BLK, self.tb, self.tc, self.h, self.spec.obs_stride, ni],
+                ));
+                if self.h == HIDDEN {
+                    scope.record(op_g1.compile_options(occ2()))?;
+                } else {
+                    scope.record(op_g1)?;
+                }
+
+                let ([d1h, d1g, d1p], [d2h, d2g, d2p]) = (&self.dwg1, &self.dwg2);
+                scope.record(
+                    reduce_all_grads(
+                        (&mut self.g_all).partition([1, 4, self.h]),
+                        (&mut self.norm_parts).partition([1, 1]),
+                        d1h,
+                        d1g,
+                        d1p,
+                        d2h,
+                        d2g,
+                        d2p,
+                        &self.dwe,
+                        &self.dwd,
+                    )
+                    .generics(g(&[
+                        self.spec.ch,
+                        self.spec.ch / 64,
+                        self.h,
+                        self.spec.obs_stride,
+                    ])),
+                )?;
+
+                scope.record(
+                    muon_step_all(
+                        (&mut self.w_all).partition([4, self.h, self.h]),
+                        (&mut self.m_all).partition([4, self.h, self.h]),
+                        (&mut self.shadow).partition([4, self.h, self.h]),
+                        &self.g_all,
+                        &self.norm_parts,
+                        ctx.lr,
+                        self.spec.max_grad_norm,
+                        self.scale_gru,
+                        self.scale_enc,
+                        self.spec.momentum,
+                    )
+                    .generics(ge_mma(
+                        A::TILE_NAME,
+                        A::TF32,
+                        &[self.h, self.h / 4],
+                    )),
+                )?;
+            }
+            Ok(())
         }
-        Ok(())
+
+        fn export_weights(&self, stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
+            if self.h != HIDDEN || self.spec.obs_stride != ROW {
+                return Err(Error::Config(format!(
+                    "PolicyWeights export requires MinGru(hidden = {HIDDEN}, obs_dim <= {ROW}), got hidden = {}, obs_dim = {}",
+                    self.h, self.spec.obs_dim
+                )));
+            }
+            let w = tensor_to_host(&self.w_all, stream)?;
+            let at = |slot: usize, k: usize, j: usize| w[(slot * HIDDEN + k) * HIDDEN + j];
+            let enc = (0..16)
+                .flat_map(|k| (0..HIDDEN).map(move |j| at(8, k, j)))
+                .collect();
+            let gru = (0..2)
+                .flat_map(|layer| (0..HIDDEN).map(move |k| (layer, k)))
+                .flat_map(|(layer, k)| {
+                    (0..128).map(move |j| {
+                        if j < 3 * HIDDEN {
+                            at(layer * 4 + j / HIDDEN, k, j % HIDDEN)
+                        } else {
+                            0.0
+                        }
+                    })
+                })
+                .collect();
+            let dec = (0..HIDDEN)
+                .flat_map(|k| (0..16).map(move |j| at(12, k, j)))
+                .collect();
+            PolicyWeights::new(enc, gru, dec)
+        }
+
+        fn debug_slot0_states(&self, stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 2]> {
+            if A::NEEDS_SHADOW {
+                return Err(Error::Config(
+                    "debug_slot0_states requires Precision::Fp32".into(),
+                ));
+            }
+            let st1_any: &dyn core::any::Any = &self.slot_st1[0];
+            let st2_any: &dyn core::any::Any = &self.slot_st2[0];
+            let (Some(s1), Some(s2)) = (
+                st1_any.downcast_ref::<GpuTensor<f32>>(),
+                st2_any.downcast_ref::<GpuTensor<f32>>(),
+            ) else {
+                return Err(Error::Config("expected f32 recurrent states".into()));
+            };
+            Ok([tensor_to_host(s1, stream)?, tensor_to_host(s2, stream)?])
+        }
+    }
+
+    /// 2-layer feedforward SiLU MLP policy (`obs -> H -> H -> 16`, no biases, Muon optimizer).
+    ///
+    /// Faster than [`MinGru`] on Markov environments that don't need recurrence, and supports any `obs_dim` in `1..=128`
+    /// regardless of `hidden`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Mlp {
+        /// Hidden width for both layers (`32`, `64`, or `128`; default `64`).
+        pub hidden: usize,
+    }
+
+    impl Default for Mlp {
+        fn default() -> Self {
+            Self { hidden: 64 }
+        }
+    }
+
+    impl Mlp {
+        /// Creates an `Mlp` policy with the given hidden width (`32`, `64`, or `128`).
+        #[must_use]
+        pub const fn with_hidden(hidden: usize) -> Self {
+            Self { hidden }
+        }
+    }
+
+    /// Device state for [`Mlp`].
+    pub struct MlpState<A: Elem> {
+        spec: PolicyBuildSpec,
+        h: usize,
+        tb: usize,
+        r: usize,
+        nr: usize,
+        scale_w1: f32,
+        w1: GpuTensor<f32>,
+        w2: GpuTensor<f32>,
+        w3: GpuTensor<f32>,
+        m1: GpuTensor<f32>,
+        m2: GpuTensor<f32>,
+        m3: GpuTensor<f32>,
+        sh1: GpuTensor<A>,
+        sh2: GpuTensor<A>,
+        sh3: GpuTensor<A>,
+        rollout_w: Option<[GpuTensor<A>; 3]>,
+        z1: GpuTensor<A>,
+        z2: GpuTensor<A>,
+        dw1: GpuTensor<f32>,
+        dw2: GpuTensor<f32>,
+        dw3: GpuTensor<f32>,
+        g1: GpuTensor<f32>,
+        g2: GpuTensor<f32>,
+        g3: GpuTensor<f32>,
+        n1: GpuTensor<f32>,
+        n2: GpuTensor<f32>,
+        n3: GpuTensor<f32>,
+    }
+
+    impl Policy for Mlp {
+        type State<A: Elem> = MlpState<A>;
+
+        fn build<A: Elem>(
+            &self,
+            stream: &Arc<CudaStream>,
+            spec: PolicyBuildSpec,
+        ) -> Result<Self::State<A>> {
+            let h = self.hidden;
+            if !matches!(h, 32 | 64 | 128) {
+                return Err(Error::Config(format!(
+                    "Mlp hidden must be 32, 64, or 128, got {h}"
+                )));
+            }
+            let o = spec.obs_stride;
+            let tb = spec.horizon * B_BLK;
+            let r = tb.min(128);
+            let nr = tb / r;
+            let mut rng = Xoshiro256PlusPlus::seed_from_u64(spec.seed);
+            let mut w1_h = vec![0.0_f32; o * h];
+            let b1 = core::f32::consts::SQRT_2 / (spec.obs_dim as f32).sqrt();
+            for k in 0..spec.obs_dim {
+                for j in 0..h {
+                    w1_h[k * h + j] = rng.uniform_f32(-b1, b1);
+                }
+            }
+            let b2 = core::f32::consts::SQRT_2 / (h as f32).sqrt();
+            let w2_h: Vec<f32> = (0..h * h).map(|_| rng.uniform_f32(-b2, b2)).collect();
+            let b3 = 1.0 / (h as f32).sqrt();
+            let mut w3_h = vec![0.0_f32; h * ROW];
+            for k in 0..h {
+                for j in 0..=spec.n_actions {
+                    w3_h[k * ROW + j] = rng.uniform_f32(-b3, b3);
+                }
+            }
+            let rollout_w = if spec.async_rollout {
+                Some([
+                    zeros(stream, &[o, h])?,
+                    zeros(stream, &[h, h])?,
+                    zeros(stream, &[h, ROW])?,
+                ])
+            } else {
+                None
+            };
+            Ok(MlpState {
+                spec,
+                h,
+                tb,
+                r,
+                nr,
+                scale_w1: (h as f32 / spec.obs_dim as f32).sqrt().max(1.0),
+                w1: tensor_from_host(stream, &w1_h, &[o, h])?,
+                w2: tensor_from_host(stream, &w2_h, &[h, h])?,
+                w3: tensor_from_host(stream, &w3_h, &[h, ROW])?,
+                m1: zeros(stream, &[o, h])?,
+                m2: zeros(stream, &[h, h])?,
+                m3: zeros(stream, &[h, ROW])?,
+                sh1: init_shadow(stream, &w1_h, &[o, h])?,
+                sh2: init_shadow(stream, &w2_h, &[h, h])?,
+                sh3: init_shadow(stream, &w3_h, &[h, ROW])?,
+                rollout_w,
+                z1: zeros(stream, &[spec.nb, tb, h])?,
+                z2: zeros(stream, &[spec.nb, tb, h])?,
+                dw1: zeros(stream, &[spec.ch, o, h])?,
+                dw2: zeros(stream, &[spec.ch, h, h])?,
+                dw3: zeros(stream, &[spec.ch, h, ROW])?,
+                g1: zeros(stream, &[o, h])?,
+                g2: zeros(stream, &[h, h])?,
+                g3: zeros(stream, &[h, ROW])?,
+                n1: zeros(stream, &[o / 4])?,
+                n2: zeros(stream, &[h / 4])?,
+                n3: zeros(stream, &[h / 4])?,
+            })
+        }
+    }
+
+    impl<A: Elem> PolicyState<A> for MlpState<A> {
+        fn record_sync_rollout_weights(
+            &mut self,
+            scope: &Scope,
+        ) -> core::result::Result<(), DeviceError> {
+            let Some([rw1, rw2, rw3]) = &mut self.rollout_w else {
+                return Ok(());
+            };
+            let a1 = A::active_weights(&self.w1, &self.sh1);
+            let a2 = A::active_weights(&self.w2, &self.sh2);
+            let a3 = A::active_weights(&self.w3, &self.sh3);
+            // SAFETY: `o`, `h`, and `ROW` are multiples of `16`, matching `copy_row` partitions.
+            unsafe {
+                scope.record(
+                    copy_row(rw1.partition([16, self.h]), a1)
+                        .generics(ge(A::TILE_NAME, &[16, self.h])),
+                )?;
+                scope.record(
+                    copy_row(rw2.partition([16, self.h]), a2)
+                        .generics(ge(A::TILE_NAME, &[16, self.h])),
+                )?;
+                scope.record(
+                    copy_row(rw3.partition([16, ROW]), a3).generics(ge(A::TILE_NAME, &[16, ROW])),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn record_infer(
+            &mut self,
+            scope: &Scope,
+            obs: &GpuTensor<f32>,
+            _term: &GpuTensor<f32>,
+            dec_out: &mut GpuTensor<f32>,
+        ) -> core::result::Result<(), DeviceError> {
+            let (w1, w2, w3) = match &self.rollout_w {
+                Some([rw1, rw2, rw3]) => (rw1, rw2, rw3),
+                None => (
+                    A::active_weights(&self.w1, &self.sh1),
+                    A::active_weights(&self.w2, &self.sh2),
+                    A::active_weights(&self.w3, &self.sh3),
+                ),
+            };
+            // SAFETY: `agents % RBM == 0` and weights have shapes `[O, H]`, `[H, H]`, `[H, 16]`.
+            unsafe {
+                scope.record(
+                    mlp_infer(dec_out.partition([RBM, ROW]), obs, w1, w2, w3).generics(ge_mma(
+                        A::TILE_NAME,
+                        A::TF32,
+                        &[RBM, self.h, self.spec.obs_stride],
+                    )),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn record_forward(
+            &mut self,
+            scope: &Scope,
+            ctx: ForwardCtx<'_, A>,
+        ) -> core::result::Result<(), DeviceError> {
+            let w1 = A::active_weights(&self.w1, &self.sh1);
+            let w2 = A::active_weights(&self.w2, &self.sh2);
+            let w3 = A::active_weights(&self.w3, &self.sh3);
+            // SAFETY: tensor shapes match `Mlp::build` and `PolicyBuildSpec` contracts.
+            unsafe {
+                scope.record(
+                    mlp_fwd(
+                        (&mut self.z1).partition([1, self.tb, self.h]),
+                        (&mut self.z2).partition([1, self.tb, self.h]),
+                        ctx.dec_out.partition([1, self.tb, ROW]),
+                        ctx.slot_obs,
+                        w1,
+                        w2,
+                        w3,
+                        ctx.a0b,
+                    )
+                    .generics(ge_mma(
+                        A::TILE_NAME,
+                        A::TF32,
+                        &[self.tb, self.r, self.nr, self.h, self.spec.obs_stride],
+                    )),
+                )?;
+            }
+            Ok(())
+        }
+
+        fn record_backward_and_step(
+            &mut self,
+            scope: &Scope,
+            ctx: BackwardCtx<'_, A>,
+        ) -> core::result::Result<(), DeviceError> {
+            let ni = self.spec.nb / self.spec.ch;
+            let o = self.spec.obs_stride;
+            let w2 = A::active_weights(&self.w2, &self.sh2);
+            let w3 = A::active_weights(&self.w3, &self.sh3);
+            let nc = self.spec.ch / 64;
+            let (n1, n2, n3) = (o / 4, self.h / 4, self.h / 4);
+            let muon_gen = |m: usize, n: usize| {
+                let tall = if m > n { "true" } else { "false" };
+                vec![
+                    A::TILE_NAME.into(),
+                    A::TF32.into(),
+                    m.to_string(),
+                    n.to_string(),
+                    n1.to_string(),
+                    n2.to_string(),
+                    n3.to_string(),
+                    tall.into(),
+                ]
+            };
+            // SAFETY: tensor shapes match `Mlp::build` and `PolicyBuildSpec` contracts.
+            unsafe {
+                scope.record(
+                    mlp_bwd(
+                        (&mut self.dw1).partition([1, o, self.h]),
+                        (&mut self.dw2).partition([1, self.h, self.h]),
+                        (&mut self.dw3).partition([1, self.h, ROW]),
+                        ctx.gdec,
+                        &self.z1,
+                        &self.z2,
+                        ctx.slot_obs,
+                        w2,
+                        w3,
+                        ctx.a0b,
+                        self.spec.obs_dim as i32,
+                    )
+                    .generics(ge_mma(
+                        A::TILE_NAME,
+                        A::TF32,
+                        &[self.tb, self.r, self.nr, self.h, o, ni],
+                    )),
+                )?;
+                scope.record(
+                    mlp_reduce_mat(
+                        (&mut self.g1).partition([4, self.h]),
+                        (&mut self.n1).partition([1]),
+                        &self.dw1,
+                    )
+                    .generics(g(&[self.spec.ch, nc, o, self.h])),
+                )?;
+                scope.record(
+                    mlp_reduce_mat(
+                        (&mut self.g2).partition([4, self.h]),
+                        (&mut self.n2).partition([1]),
+                        &self.dw2,
+                    )
+                    .generics(g(&[self.spec.ch, nc, self.h, self.h])),
+                )?;
+                scope.record(
+                    mlp_reduce_mat(
+                        (&mut self.g3).partition([4, ROW]),
+                        (&mut self.n3).partition([1]),
+                        &self.dw3,
+                    )
+                    .generics(g(&[self.spec.ch, nc, self.h, ROW])),
+                )?;
+                scope.record(
+                    mlp_muon_mat(
+                        (&mut self.w1).partition([o, self.h]),
+                        (&mut self.m1).partition([o, self.h]),
+                        (&mut self.sh1).partition([o, self.h]),
+                        &self.g1,
+                        &self.n1,
+                        &self.n2,
+                        &self.n3,
+                        ctx.lr,
+                        self.spec.max_grad_norm,
+                        self.scale_w1,
+                        self.spec.momentum,
+                    )
+                    .generics(muon_gen(o, self.h)),
+                )?;
+                scope.record(
+                    mlp_muon_mat(
+                        (&mut self.w2).partition([self.h, self.h]),
+                        (&mut self.m2).partition([self.h, self.h]),
+                        (&mut self.sh2).partition([self.h, self.h]),
+                        &self.g2,
+                        &self.n1,
+                        &self.n2,
+                        &self.n3,
+                        ctx.lr,
+                        self.spec.max_grad_norm,
+                        1.0,
+                        self.spec.momentum,
+                    )
+                    .generics(muon_gen(self.h, self.h)),
+                )?;
+                scope.record(
+                    mlp_muon_mat(
+                        (&mut self.w3).partition([self.h, ROW]),
+                        (&mut self.m3).partition([self.h, ROW]),
+                        (&mut self.sh3).partition([self.h, ROW]),
+                        &self.g3,
+                        &self.n1,
+                        &self.n2,
+                        &self.n3,
+                        ctx.lr,
+                        self.spec.max_grad_norm,
+                        1.0,
+                        self.spec.momentum,
+                    )
+                    .generics(muon_gen(self.h, ROW)),
+                )?;
+            }
+            Ok(())
+        }
     }
 }
+
+#[cfg(feature = "cuda")]
+pub use gpu::{
+    BackwardCtx, Elem, ForwardCtx, FusedRolloutCtx, MinGru, MinGruState, Mlp, MlpState, Policy,
+    PolicyBuildSpec, PolicyState,
+};
 
 /// MinGRU layer with a gated residual: `h += z * (h~ - h)`, `out = s * h + (1 - s) * x`.
 fn min_gru(w: &[f32], layer: usize, x: &[f32; HIDDEN], h: &mut [f32; HIDDEN]) -> [f32; HIDDEN] {
