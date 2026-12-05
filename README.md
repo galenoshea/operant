@@ -7,6 +7,8 @@
 <p align="center"><strong>GPU-resident reinforcement learning in Rust.</strong></p>
 
 <p align="center">
+  <a href="https://crates.io/crates/operant">crates.io</a> ·
+  <a href="https://docs.rs/operant">docs.rs</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -79,20 +81,6 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 | 4,096 | `fp32` | Async | 27.3M SPS | 103.0M SPS (1.27 ms) | 3.77× | 0.023–0.056 s |
 | 16,384 | `fp32` | On-policy | 38.4M SPS | 117.6M SPS (4.46 ms) | 3.06× | 0.081–0.100 s |
 | 16,384 | `fp32` | Async | 50.1M SPS | 115.2M SPS (4.55 ms) | 2.30× | 0.120–0.314 s |
-
-Run the corresponding 16,384-agent on-policy benchmarks for Operant. Each
-command prints one JSON record per trial.
-
-```sh
-# bf16
-cargo run --release --example bench -- 16384 16384 60000000 3 0 1 0
-
-# fp32 with TF32 Tensor Core operations
-cargo run --release --example bench -- 16384 16384 60000000 3 0 0 0
-```
-
-See the [benchmark CLI options](docs/USAGE.md#headless-throughput--convergence-benchmark)
-for other agent counts and execution modes.
 
 ## Development
 

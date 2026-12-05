@@ -65,24 +65,6 @@ cargo run --release --example watch
   ```
 - **Controls:** `q`, `Esc`, or `Ctrl-C` quits.
 
-### Headless throughput & convergence benchmark
-
-```sh
-# Usage:
-# cargo run --release --example bench -- <agents> <minibatch_rows> <total_timesteps> <trials> [verbose] [bf16] [async_rollout]
-
-# Recommended presets (3 trials each):
-cargo run --release --example bench -- 16384 16384 60000000 3 0 1 0  # 16k bf16, on-policy (fastest)
-cargo run --release --example bench -- 16384 16384 60000000 3 0 1 1  # 16k bf16, async
-cargo run --release --example bench -- 16384 16384 60000000 3 0 0 0  # 16k fp32 (tf32 TC), on-policy
-cargo run --release --example bench -- 4096  16384 15000000 3 0 1 0  # 4k  bf16, on-policy
-```
-
-Prints one JSON line per trial:
-- `setup_seconds`: JIT compile + graph capture time (excluded from `steady_sps`; trial 1+ reuses the in-process JIT cache).
-- `reached`, `steps_to_score`, `seconds_to_score`, `final_ep_len`: convergence to mean episode length `>= 195.0`.
-- `steady_sps`: steady-state environment steps/sec averaged over 100 graph replays.
-
 ---
 
 ## 3. Using `operant` as a Rust Library
