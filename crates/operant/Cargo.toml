@@ -1,0 +1,24 @@
+[package]
+name = "operant"
+description = "GPU-resident reinforcement learning in pure Rust: cuTile kernels, CUDA-graph PPO, GPU environments."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["rl", "cuda", "gpu", "ppo", "machine-learning"]
+categories = ["science", "simulation", "hardware-support"]
+
+[lints]
+workspace = true
+
+[dependencies]
+cuda-async.workspace = true
+cuda-core.workspace = true
+cutile.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+ratatui.workspace = true

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.4.0-alpha.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+authors = ["Galen O'Shea <goshea@me.com>"]
+repository = "https://github.com/galenoshea/operant"
+
+[workspace.dependencies]
+cuda-async = "0.5.0"
+cuda-core = "0.5.0"
+cutile = "0.5.0"
+ratatui = "0.30.2"
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.bench]
+inherits = "release"
+debug = true

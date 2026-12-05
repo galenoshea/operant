@@ -1,0 +1,52 @@
+# Local Agent Instructions & Tooling (never commit)
+/AGENTS.md
+/CLAUDE.md
+/.claude/
+/.codex/
+/.gemini/
+/.cursor/
+/.design/
+
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# GPU / CUDA / Profiling
+*.ptx
+*.cubin
+*.fatbin
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.nsys-rep
+*.ncu-rep
+*.qdstrm
+compute-sanitizer*.log
+
+# ML / Training / Artifacts
+/checkpoints/
+/runs/
+/artifacts/
+/datasets/
+/models/
+*.safetensors
+*.gguf
+*.onnx
+*.bin
+
+# Python / Benchmarks (if used for reference harnesses)
+__pycache__/
+*.py[cod]
+.venv/
+/dist/
+*.egg-info/
+*.whl
+
+# Environment & Editor
+.env
+.env.*
+.DS_Store
+*.swp
+.idea/

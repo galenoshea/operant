@@ -1,0 +1,8 @@
+[alias]
+train = ["run", "--release", "-p", "operant", "--example", "train", "--"]
+
+[build]
+rustflags = ["-C", "target-cpu=native"]
+
+[env]
+CUDA_TOOLKIT_PATH = { value = "/usr/local/cuda-13.5", force = false }
