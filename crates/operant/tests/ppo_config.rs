@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cuda_async::cuda_graph::Scope;
 use cuda_async::error::DeviceError;
-use operant::env::{CartPole, Env, ROW, StepIo};
+use operant::env::{Env, ROW, StepIo};
 use operant::ppo::{Ppo, PpoConfig};
 use operant::{CudaContext, CudaStream, Error, Result, is_cuda_available, tensor_from_host, zeros};
 
@@ -112,19 +112,14 @@ fn rejects_invalid_tensor_shapes_before_gpu_launch() {
         tensor_from_host::<f32>(&stream, &[], &[0, i32::MAX as usize, 2]),
         Err(Error::Config(_))
     ));
-    assert!(matches!(
-        CartPole::new(&stream, (usize::MAX / ROW) + 1, 73),
-        Err(Error::Config(_))
-    ));
 
-    let mut env = CartPole::new(&stream, 16, 73).expect("valid CartPole");
     let mut obs = zeros(&stream, &[32, ROW]).expect("observation buffer");
     let actions = zeros(&stream, &[16, 1]).expect("action buffer");
     let mut rewards = zeros(&stream, &[16, 1]).expect("reward buffer");
     let mut terminated = zeros(&stream, &[16, 1]).expect("termination buffer");
     let mut truncated = zeros(&stream, &[16, 1]).expect("truncation buffer");
     let mut mask = zeros(&stream, &[16, ROW]).expect("mask buffer");
-    let mut io = StepIo {
+    let io = StepIo {
         obs: &mut obs,
         actions: &actions,
         rewards: &mut rewards,
@@ -132,7 +127,7 @@ fn rejects_invalid_tensor_shapes_before_gpu_launch() {
         truncated: &mut truncated,
         mask: &mut mask,
     };
-    assert!(env.reset(&stream, &mut io).is_err());
+    assert!(io.validate(16, ROW).is_err());
 }
 
 #[test]

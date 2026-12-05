@@ -1,5 +1,5 @@
 [alias]
-train = ["run", "--release", "-p", "operant", "--example", "train", "--"]
+train = ["run", "--release", "-p", "operant-envs", "--example", "train", "--"]
 lander = ["run", "--profile", "viewer", "-p", "operant-lander"]
 
 [build]

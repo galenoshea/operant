@@ -17,9 +17,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use operant::env::CartPole;
 use operant::ppo::{Ppo, PpoConfig, PpoStats};
 use operant::{CudaContext, map_cuda_err};
+use operant_envs::CartPole;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};

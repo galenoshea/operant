@@ -1,13 +1,14 @@
 //! GPU↔CPU physics parity and end-to-end PPO training verification for `LunarLander`.
 use cutile::prelude::{CudaGraph, DeviceOp};
-use operant::env::{
-    Env, LUNAR_LANDER_ACTIONS, LUNAR_LANDER_OBS_DIM, LanderAction, LanderOutcome, LunarLander,
-    LunarLanderState, ROW, StepIo, lunar_lander_step,
-};
+use operant::env::{Env, ROW, StepIo};
 use operant::policy::HostPolicy;
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::rng::Xoshiro256PlusPlus;
 use operant::{CudaContext, is_cuda_available, tensor_from_host, tensor_to_host, zeros};
+use operant_envs::{
+    LUNAR_LANDER_ACTIONS, LUNAR_LANDER_OBS_DIM, LanderAction, LanderOutcome, LunarLander,
+    LunarLanderState, lunar_lander_step,
+};
 
 #[test]
 fn gpu_and_cpu_lunar_lander_physics_match() {

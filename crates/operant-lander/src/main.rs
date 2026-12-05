@@ -15,19 +15,19 @@ use std::time::Instant;
 use bevy::prelude::*;
 use bevy::window::WindowResolution;
 use operant::Result;
-use operant::lander::{
+use operant::policy::{HostPolicy, PolicyWeights};
+use operant::rng::Xoshiro256PlusPlus;
+use operant_envs::{
     LUNAR_LANDER_ACTIONS, LUNAR_LANDER_PAD_HALF_W, LanderAction, LanderOutcome, LunarLanderState,
     lunar_lander_step, lunar_lander_terrain_y,
 };
-use operant::policy::{HostPolicy, PolicyWeights};
-use operant::rng::Xoshiro256PlusPlus;
 
-#[cfg(feature = "train")]
-use operant::env::LunarLander;
 #[cfg(feature = "train")]
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 #[cfg(feature = "train")]
 use operant::{CudaContext, map_cuda_err};
+#[cfg(feature = "train")]
+use operant_envs::LunarLander;
 
 const DEFAULT_CHECKPOINT: &str = "checkpoints/lunar_lander.policy";
 const SIM_DT: f32 = 0.02;

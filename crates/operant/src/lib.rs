@@ -4,14 +4,13 @@
 //! - With the default `cuda` feature enabled, every GPU kernel runs in pure Rust JIT-compiled by cuTile (`bf16`/`f32`
 //!   Tensor Core `mma`, recompute-fused MinGRU / MLP forward/backward, vectorized GAE/PPO, parallel Muon).
 //! - With `default-features = false`, the crate exposes pure-CPU [`policy::HostPolicy`], [`policy::PolicyWeights`],
-//!   [`lander`], and [`rng`] with **zero CUDA dependencies**, so trained checkpoints can run natively on macOS,
+//!   and [`rng`] with **zero CUDA dependencies**, so trained checkpoints can run natively on macOS,
 //!   Windows, or non-CUDA Linux machines.
 
 #[cfg(feature = "cuda")]
 pub mod env;
 #[cfg(feature = "cuda")]
 pub mod kernels;
-pub mod lander;
 pub mod policy;
 #[cfg(feature = "cuda")]
 pub mod ppo;

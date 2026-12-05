@@ -1,8 +1,8 @@
 //! The host-side policy + CartPole used for watching trained agents must reproduce the GPU rollout exactly.
-use operant::env::CartPole;
-use operant::policy::{HIDDEN, HostPolicy, cartpole_step};
+use operant::policy::{HIDDEN, HostPolicy};
 use operant::ppo::{Ppo, PpoConfig};
 use operant::{CudaContext, is_cuda_available};
+use operant_envs::{CartPole, cartpole_step};
 
 const T: usize = 32;
 

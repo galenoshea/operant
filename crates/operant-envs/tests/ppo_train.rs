@@ -1,9 +1,9 @@
 //! End-to-end verification of both `bf16` and `f32` CUDA PPO paths (sync solve, exported host policy,
 //! async overlap, and `CH = 64` minibatch tiling).
-use operant::env::CartPole;
-use operant::policy::{HostPolicy, cartpole_step};
+use operant::policy::HostPolicy;
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::{CudaContext, is_cuda_available};
+use operant_envs::{CartPole, cartpole_step};
 
 fn assert_sync_solves_cartpole(precision: Precision) {
     if !is_cuda_available() {

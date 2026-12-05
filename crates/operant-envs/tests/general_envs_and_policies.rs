@@ -5,10 +5,11 @@ use std::sync::Arc;
 use cuda_async::cuda_graph::Scope;
 use cuda_async::error::DeviceError;
 use cutile::prelude::*;
-use operant::env::{CartPole, Env, ROW, StepIo};
+use operant::env::{Env, ROW, StepIo};
 use operant::policy::{MinGru, Mlp};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::{CudaContext, CudaStream, GpuTensor, Result, is_cuda_available, zeros};
+use operant_envs::CartPole;
 
 const BM: usize = 16;
 const OBS_DIM: usize = 20;

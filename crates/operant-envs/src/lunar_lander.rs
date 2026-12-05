@@ -18,10 +18,10 @@ use cuda_async::error::DeviceError;
 use cutile::prelude::*;
 
 #[cfg(feature = "cuda")]
-use crate::env::{Env, ROW, StepIo};
-use crate::rng::Xoshiro256PlusPlus;
+use operant::env::{Env, ROW, StepIo};
+use operant::rng::Xoshiro256PlusPlus;
 #[cfg(feature = "cuda")]
-use crate::{CudaStream, Error, GpuTensor, Result, tensor_from_host};
+use operant::{CudaStream, Error, GpuTensor, Result, map_cuda_err, tensor_from_host};
 
 /// Number of observation features per Lunar Lander slot.
 pub const LUNAR_LANDER_OBS_DIM: usize = 8;
@@ -659,20 +659,20 @@ impl Env for LunarLander {
     }
 
     fn reset(&mut self, stream: &Arc<CudaStream>, io: &mut StepIo<'_>) -> Result<()> {
-        io.validate(self.n, ROW).map_err(crate::map_cuda_err)?;
+        io.validate(self.n, ROW).map_err(map_cuda_err)?;
         // SAFETY: `self.n % LBM == 0`; shapes `[n, 16]` match `copy_row`.
         unsafe {
-            crate::kernels::copy_row(
+            operant::kernels::copy_row(
                 (&mut self.state).partition([LBM, STATE_COLS]),
                 &self.init_state,
             )
             .generics(vec!["f32".into(), LBM.to_string(), STATE_COLS.to_string()])
             .sync_on(stream)
-            .map_err(crate::map_cuda_err)?;
-            crate::kernels::copy_row((&mut *io.obs).partition([LBM, ROW]), &self.init_obs)
+            .map_err(map_cuda_err)?;
+            operant::kernels::copy_row((&mut *io.obs).partition([LBM, ROW]), &self.init_obs)
                 .generics(vec!["f32".into(), LBM.to_string(), ROW.to_string()])
                 .sync_on(stream)
-                .map_err(crate::map_cuda_err)?;
+                .map_err(map_cuda_err)?;
         }
         Ok(())
     }

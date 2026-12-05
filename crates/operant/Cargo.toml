@@ -23,6 +23,3 @@ cuda-async = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
 tempfile.workspace = true
-
-[dev-dependencies]
-ratatui.workspace = true

@@ -27,7 +27,7 @@ Run all commands from the workspace root.
 cargo train
 ```
 
-`cargo train` is an alias in [.cargo/config.toml](../.cargo/config.toml) for `cargo run --release -p operant --example train --`.
+`cargo train` is an alias in [.cargo/config.toml](../.cargo/config.toml) for `cargo run --release -p operant-envs --example train --`.
 
 - Opens a terminal dashboard showing episode length, losses, entropy, KL, and steps/sec.
 - Stops automatically once 5 consecutive samples average `>= 195.0` steps (or at the step budget).
@@ -55,13 +55,13 @@ The JSONL log starts with a run-metadata header line followed by one JSON record
 ### Watch a trained policy in the terminal (`ratatui`)
 
 ```sh
-cargo run --release --example watch
+cargo run --release -p operant-envs --example watch
 ```
 
 - Loads `checkpoints/cartpole.policy` and runs it greedily at 50 Hz in the terminal using the exact CartPole dynamics the GPU trained on (`HostPolicy` + `cartpole_step`).
 - Pass a custom checkpoint or RNG seed:
   ```sh
-  cargo run --release --example watch -- checkpoints/run1.policy --seed 42
+  cargo run --release -p operant-envs --example watch -- checkpoints/run1.policy --seed 42
   ```
 - **Controls:** `q`, `Esc`, or `Ctrl-C` quits.
 
@@ -89,10 +89,10 @@ Add `operant` as a path (or workspace) dependency, then drive `Ppo` directly:
 
 ```rust
 use std::path::Path;
-use operant::env::CartPole;
 use operant::policy::{MinGru, Mlp};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::{CudaContext, Result, map_cuda_err};
+use operant_envs::CartPole;
 
 fn main() -> Result<()> {
     let ctx = CudaContext::new(0).map_err(map_cuda_err)?;
@@ -155,7 +155,8 @@ fn main() -> Result<()> {
 
 ```rust
 use std::path::Path;
-use operant::policy::{HostPolicy, PolicyWeights, cartpole_step};
+use operant::policy::{HostPolicy, PolicyWeights};
+use operant_envs::cartpole_step;
 
 let weights = PolicyWeights::load(Path::new("checkpoints/cartpole.policy"))?;
 let mut policy = HostPolicy::new(weights);
@@ -203,7 +204,7 @@ Validated environment limits in `Ppo::with_policy`:
 
 ### Skeleton
 
-See [`CartPole`](../crates/operant/src/env.rs) and [`general_envs_and_policies.rs`](../crates/operant/tests/general_envs_and_policies.rs) (5-action, 20-obs dynamically masked environment) for full working references. At a high level:
+See [`CartPole`](../crates/operant-envs/src/cartpole.rs), [`LunarLander`](../crates/operant-envs/src/lunar_lander.rs), and [`general_envs_and_policies.rs`](../crates/operant-envs/tests/general_envs_and_policies.rs) (5-action, 20-obs dynamically masked environment) for full working references. At a high level:
 
 ```rust
 use std::sync::Arc;

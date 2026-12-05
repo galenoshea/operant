@@ -9,8 +9,9 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use operant::policy::{CARTPOLE_MAX_STEPS, HostPolicy, PolicyWeights, cartpole_step};
+use operant::policy::{HostPolicy, PolicyWeights};
 use operant::rng::Xoshiro256PlusPlus;
+use operant_envs::{CARTPOLE_MAX_STEPS, cartpole_step};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::style::Color;
 use ratatui::widgets::canvas::{Canvas, Line, Rectangle};

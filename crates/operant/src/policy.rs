@@ -12,46 +12,88 @@ use crate::{Error, Result};
 
 const ROW: usize = 16;
 
-/// Recurrent hidden width (matches the trainer).
+/// Default recurrent hidden width.
 pub const HIDDEN: usize = 32;
-/// GPU CartPole truncates episodes at this many steps.
-pub const CARTPOLE_MAX_STEPS: u32 = 200;
+#[cfg(test)]
 const ENC_LEN: usize = 16 * HIDDEN;
+#[cfg(test)]
 const GRU_LEN: usize = 2 * HIDDEN * 128;
+#[cfg(test)]
 const DEC_LEN: usize = HIDDEN * 16;
 const MAGIC: &[u8; 8] = b"OPRNTPOL";
-const VERSION: u32 = 1;
-const HEADER_LEN: usize = 16;
-const CHECKPOINT_LEN: usize = HEADER_LEN + size_of::<f32>() * (ENC_LEN + GRU_LEN + DEC_LEN);
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
+const HEADER_LEN_V1: usize = 16;
+const HEADER_LEN_V2: usize = 20;
 
-/// Trained policy weights in the trainer's padded device layouts.
+/// Trained MinGRU policy weights in the trainer's padded device layouts.
+///
+/// Supports `hidden ∈ {32, 64, 128}` and `obs_stride ∈ {16, 32, 64, 128}` (`obs_stride <= hidden`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolicyWeights {
-    /// Encoder `[16, H]` (rows `0..4` used: `x, x_dot, theta, theta_dot`).
+    /// Recurrent hidden width (`32`, `64`, or `128`).
+    pub hidden: usize,
+    /// Power-of-two padded observation stride (`16`, `32`, `64`, or `128`).
+    pub obs_stride: usize,
+    /// Encoder `[obs_stride, hidden]`.
     pub enc: Vec<f32>,
-    /// MinGRU `[2, H, 128]`: per layer, columns `0..H` hidden, `H..2H` gate, `2H..3H` projection.
+    /// MinGRU `[2, hidden, 4 * hidden]`: per layer, columns `0..H` hidden, `H..2H` gate, `2H..3H` projection.
     pub gru: Vec<f32>,
-    /// Decoder `[H, 16]`: column `0`/`1` action logits, `2` value.
+    /// Decoder `[hidden, 16]`: columns `0..n_actions` action logits, column `n_actions` value.
     pub dec: Vec<f32>,
 }
 
 impl PolicyWeights {
-    /// Validates tensor sizes.
+    /// Validates default-width (`hidden = 32`, `obs_stride = 16`) tensor sizes.
     pub fn new(enc: Vec<f32>, gru: Vec<f32>, dec: Vec<f32>) -> Result<Self> {
-        if enc.len() != ENC_LEN || gru.len() != GRU_LEN || dec.len() != DEC_LEN {
+        Self::with_dims(HIDDEN, ROW, enc, gru, dec)
+    }
+
+    /// Validates tensor sizes for explicit `(hidden, obs_stride)`.
+    pub fn with_dims(
+        hidden: usize,
+        obs_stride: usize,
+        enc: Vec<f32>,
+        gru: Vec<f32>,
+        dec: Vec<f32>,
+    ) -> Result<Self> {
+        if !matches!(hidden, 32 | 64 | 128) || !matches!(obs_stride, 16 | 32 | 64 | 128) {
             return Err(Error::Config(format!(
-                "policy weight sizes {}/{}/{} != {ENC_LEN}/{GRU_LEN}/{DEC_LEN}",
+                "unsupported PolicyWeights dims (hidden = {hidden}, obs_stride = {obs_stride})"
+            )));
+        }
+        let enc_len = obs_stride * hidden;
+        let gru_len = 2 * hidden * (4 * hidden);
+        let dec_len = hidden * ROW;
+        if enc.len() != enc_len || gru.len() != gru_len || dec.len() != dec_len {
+            return Err(Error::Config(format!(
+                "policy weight sizes {}/{}/{} != {enc_len}/{gru_len}/{dec_len}",
                 enc.len(),
                 gru.len(),
                 dec.len()
             )));
         }
-        Ok(Self { enc, gru, dec })
+        Ok(Self {
+            hidden,
+            obs_stride,
+            enc,
+            gru,
+            dec,
+        })
     }
 
-    /// Writes `MAGIC | version u32 | hidden u32 | enc | gru | dec` (little-endian `f32`), atomically via a temp file.
+    /// Writes a binary checkpoint atomically via a temp file.
+    ///
+    /// Uses `v1` (`MAGIC | 1u32 | 32u32 | floats`) when `(hidden, obs_stride) == (32, 16)`, and
+    /// `v2` (`MAGIC | 2u32 | hidden u32 | obs_stride u32 | floats`) otherwise.
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if (self.enc.len(), self.gru.len(), self.dec.len()) != (ENC_LEN, GRU_LEN, DEC_LEN) {
+        let enc_len = self.obs_stride * self.hidden;
+        let gru_len = 2 * self.hidden * (4 * self.hidden);
+        let dec_len = self.hidden * ROW;
+        if !matches!(self.hidden, 32 | 64 | 128)
+            || !matches!(self.obs_stride, 16 | 32 | 64 | 128)
+            || (self.enc.len(), self.gru.len(), self.dec.len()) != (enc_len, gru_len, dec_len)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid policy weight sizes",
@@ -62,10 +104,19 @@ impl PolicyWeights {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
-        let mut buf = Vec::with_capacity(CHECKPOINT_LEN);
+        let is_v1 = self.hidden == HIDDEN && self.obs_stride == ROW;
+        let header_len = if is_v1 { HEADER_LEN_V1 } else { HEADER_LEN_V2 };
+        let mut buf =
+            Vec::with_capacity(header_len + size_of::<f32>() * (enc_len + gru_len + dec_len));
         buf.extend_from_slice(MAGIC);
-        buf.extend_from_slice(&VERSION.to_le_bytes());
-        buf.extend_from_slice(&(HIDDEN as u32).to_le_bytes());
+        if is_v1 {
+            buf.extend_from_slice(&VERSION_V1.to_le_bytes());
+            buf.extend_from_slice(&(self.hidden as u32).to_le_bytes());
+        } else {
+            buf.extend_from_slice(&VERSION_V2.to_le_bytes());
+            buf.extend_from_slice(&(self.hidden as u32).to_le_bytes());
+            buf.extend_from_slice(&(self.obs_stride as u32).to_le_bytes());
+        }
         for v in self.enc.iter().chain(&self.gru).chain(&self.dec) {
             buf.extend_from_slice(&v.to_le_bytes());
         }
@@ -75,50 +126,76 @@ impl PolicyWeights {
         Ok(())
     }
 
-    /// Loads and validates a checkpoint written by [`Self::save`].
+    /// Loads and validates a `v1` or `v2` checkpoint written by [`Self::save`].
     pub fn load(path: &Path) -> Result<Self> {
-        let mut bytes = Vec::with_capacity(CHECKPOINT_LEN + 1);
+        // Max v2 checkpoint size (hidden = 128, obs_stride = 128): ~600 KiB.
+        const MAX_BYTES: u64 = 1024 * 1024;
+        let mut bytes = Vec::new();
         fs::File::open(path)
-            .and_then(|file| {
-                file.take((CHECKPOINT_LEN + 1) as u64)
-                    .read_to_end(&mut bytes)
-            })
+            .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
             .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-        let (header, body) = bytes
-            .split_at_checked(HEADER_LEN)
-            .ok_or_else(|| Error::Config("checkpoint truncated".into()))?;
-        let words = header.as_chunks::<4>().0;
-        let word = |i: usize| u32::from_le_bytes(words[i / 4]);
-        if &header[..8] != MAGIC {
+        if bytes.len() < HEADER_LEN_V1 {
+            return Err(Error::Config("checkpoint truncated".into()));
+        }
+        if &bytes[..8] != MAGIC {
             return Err(Error::Config(format!(
                 "{} is not an Operant policy checkpoint",
                 path.display()
             )));
         }
-        if word(8) != VERSION || word(12) as usize != HIDDEN {
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let hidden = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let (obs_stride, body) = match version {
+            VERSION_V1 => {
+                if hidden != HIDDEN {
+                    return Err(Error::Config(format!(
+                        "unsupported v1 checkpoint hidden width {hidden}"
+                    )));
+                }
+                (ROW, &bytes[HEADER_LEN_V1..])
+            }
+            VERSION_V2 => {
+                if bytes.len() < HEADER_LEN_V2 {
+                    return Err(Error::Config("v2 checkpoint truncated".into()));
+                }
+                let obs_stride =
+                    u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+                (obs_stride, &bytes[HEADER_LEN_V2..])
+            }
+            other => {
+                return Err(Error::Config(format!(
+                    "unsupported checkpoint version {other}"
+                )));
+            }
+        };
+        if !matches!(hidden, 32 | 64 | 128) || !matches!(obs_stride, 16 | 32 | 64 | 128) {
             return Err(Error::Config(format!(
-                "unsupported checkpoint (version {}, hidden {})",
-                word(8),
-                word(12)
+                "unsupported checkpoint dims (hidden {hidden}, obs_stride {obs_stride})"
             )));
         }
+        let enc_len = obs_stride * hidden;
+        let gru_len = 2 * hidden * (4 * hidden);
+        let dec_len = hidden * ROW;
         let (floats, rest) = body.as_chunks::<4>();
-        if !rest.is_empty() || floats.len() != ENC_LEN + GRU_LEN + DEC_LEN {
+        if !rest.is_empty() || floats.len() != enc_len + gru_len + dec_len {
             return Err(Error::Config("checkpoint has the wrong size".into()));
         }
         let mut all = floats.iter().map(|b| f32::from_le_bytes(*b));
         let mut take = |n: usize| all.by_ref().take(n).collect::<Vec<_>>();
-        let (enc, gru, dec) = (take(ENC_LEN), take(GRU_LEN), take(DEC_LEN));
-        Self::new(enc, gru, dec)
+        let (enc, gru, dec) = (take(enc_len), take(gru_len), take(dec_len));
+        Self::with_dims(hidden, obs_stride, enc, gru, dec)
     }
 }
 
-/// Single-agent recurrent policy state.
+/// Single-agent recurrent policy state (pure CPU, supports any `MinGru` hidden width and `1..=128` observations).
 #[derive(Clone, Debug)]
 pub struct HostPolicy {
     w: PolicyWeights,
-    h1: [f32; HIDDEN],
-    h2: [f32; HIDDEN],
+    h1: Vec<f32>,
+    h2: Vec<f32>,
+    enc_buf: Vec<f32>,
+    x1_buf: Vec<f32>,
+    x2_buf: Vec<f32>,
 }
 
 /// Output of one [`HostPolicy::forward`] step.
@@ -146,19 +223,26 @@ impl HostPolicy {
     /// Fresh policy with zeroed recurrent state.
     #[must_use]
     pub fn new(weights: PolicyWeights) -> Self {
+        let h = weights.hidden;
         Self {
             w: weights,
-            h1: [0.0; HIDDEN],
-            h2: [0.0; HIDDEN],
+            h1: vec![0.0; h],
+            h2: vec![0.0; h],
+            enc_buf: vec![0.0; h],
+            x1_buf: vec![0.0; h],
+            x2_buf: vec![0.0; h],
         }
     }
 
     /// Sets the recurrent state (e.g. to match a GPU rollout).
     pub fn set_hidden(&mut self, h1: [f32; HIDDEN], h2: [f32; HIDDEN]) {
-        (self.h1, self.h2) = (h1, h2);
+        if self.w.hidden == HIDDEN {
+            self.h1.copy_from_slice(&h1);
+            self.h2.copy_from_slice(&h2);
+        }
     }
 
-    /// One step for 4-feature CartPole observations. `terminated` clears the recurrent state (truncation does not).
+    /// One step for 4-feature binary observations. `terminated` clears the recurrent state (truncation does not).
     pub fn forward(&mut self, obs: [f32; 4], terminated: bool) -> PolicyOut {
         let (logits, value) = self.forward_slice(&obs, 2, terminated);
         PolicyOut {
@@ -167,24 +251,41 @@ impl HostPolicy {
         }
     }
 
-    /// Generalized single-agent forward pass for `1..=16` observations and `2..=15` discrete actions.
+    /// Generalized single-agent forward pass for `1..=obs_stride` observations and `2..=15` discrete actions.
     pub fn forward_slice(
         &mut self,
         obs: &[f32],
         n_actions: usize,
         terminated: bool,
     ) -> (Vec<f32>, f32) {
+        let h = self.w.hidden;
         if terminated {
-            (self.h1, self.h2) = ([0.0; HIDDEN], [0.0; HIDDEN]);
+            self.h1.fill(0.0);
+            self.h2.fill(0.0);
         }
-        let d = obs.len().min(ROW);
-        let mut enc = [0.0_f32; HIDDEN];
-        for (j, e) in enc.iter_mut().enumerate() {
-            *e = (0..d).map(|k| obs[k] * self.w.enc[k * HIDDEN + j]).sum();
+        let d = obs.len().min(self.w.obs_stride);
+        for (j, e) in self.enc_buf.iter_mut().enumerate() {
+            *e = (0..d).map(|k| obs[k] * self.w.enc[k * h + j]).sum();
         }
-        let x1 = min_gru(&self.w.gru, 0, &enc, &mut self.h1);
-        let x2 = min_gru(&self.w.gru, 1, &x1, &mut self.h2);
-        let dot = |col: usize| (0..HIDDEN).map(|k| x2[k] * self.w.dec[k * 16 + col]).sum();
+        min_gru_into(
+            &self.w.gru,
+            h,
+            0,
+            &self.enc_buf,
+            &mut self.h1,
+            &mut self.x1_buf,
+        );
+        min_gru_into(
+            &self.w.gru,
+            h,
+            1,
+            &self.x1_buf,
+            &mut self.h2,
+            &mut self.x2_buf,
+        );
+        let x2 = &self.x2_buf;
+        let dec = &self.w.dec;
+        let dot = |col: usize| (0..h).map(|k| x2[k] * dec[k * ROW + col]).sum();
         let act = n_actions.min(ROW - 1);
         let logits = (0..act).map(dot).collect();
         (logits, dot(act))
@@ -964,33 +1065,30 @@ mod gpu {
         }
 
         fn export_weights(&self, stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
-            if self.h != HIDDEN || self.spec.obs_stride != ROW {
-                return Err(Error::Config(format!(
-                    "PolicyWeights export requires MinGru(hidden = {HIDDEN}, obs_dim <= {ROW}), got hidden = {}, obs_dim = {}",
-                    self.h, self.spec.obs_dim
-                )));
-            }
+            let h = self.h;
+            let obs_stride = self.spec.obs_stride;
             let w = tensor_to_host(&self.w_all, stream)?;
-            let at = |slot: usize, k: usize, j: usize| w[(slot * HIDDEN + k) * HIDDEN + j];
-            let enc = (0..16)
-                .flat_map(|k| (0..HIDDEN).map(move |j| at(8, k, j)))
+            let at = |slot: usize, k: usize, j: usize| w[(slot * h + k) * h + j];
+            let enc = (0..obs_stride)
+                .flat_map(|k| (0..h).map(move |j| at(8, k, j)))
                 .collect();
+            let gru_cols = 4 * h;
             let gru = (0..2)
-                .flat_map(|layer| (0..HIDDEN).map(move |k| (layer, k)))
+                .flat_map(|layer| (0..h).map(move |k| (layer, k)))
                 .flat_map(|(layer, k)| {
-                    (0..128).map(move |j| {
-                        if j < 3 * HIDDEN {
-                            at(layer * 4 + j / HIDDEN, k, j % HIDDEN)
+                    (0..gru_cols).map(move |j| {
+                        if j < 3 * h {
+                            at(layer * 4 + j / h, k, j % h)
                         } else {
                             0.0
                         }
                     })
                 })
                 .collect();
-            let dec = (0..HIDDEN)
-                .flat_map(|k| (0..16).map(move |j| at(12, k, j)))
+            let dec = (0..h)
+                .flat_map(|k| (0..ROW).map(move |j| at(12, k, j)))
                 .collect();
-            PolicyWeights::new(enc, gru, dec)
+            PolicyWeights::with_dims(h, obs_stride, enc, gru, dec)
         }
 
         fn debug_slot0_states(&self, stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 2]> {
@@ -1360,42 +1458,20 @@ pub use gpu::{
 };
 
 /// MinGRU layer with a gated residual: `h += z * (h~ - h)`, `out = s * h + (1 - s) * x`.
-fn min_gru(w: &[f32], layer: usize, x: &[f32; HIDDEN], h: &mut [f32; HIDDEN]) -> [f32; HIDDEN] {
+fn min_gru_into(w: &[f32], h_dim: usize, layer: usize, x: &[f32], h: &mut [f32], out: &mut [f32]) {
+    let cols = 4 * h_dim;
     let mm = |part: usize, j: usize| -> f32 {
-        (0..HIDDEN)
-            .map(|k| x[k] * w[(layer * HIDDEN + k) * 128 + part * HIDDEN + j])
+        (0..h_dim)
+            .map(|k| x[k] * w[(layer * h_dim + k) * cols + part * h_dim + j])
             .sum()
     };
-    let mut out = [0.0_f32; HIDDEN];
-    for j in 0..HIDDEN {
+    for j in 0..h_dim {
         let (hid, gate, proj) = (mm(0, j), mm(1, j), mm(2, j));
         let h_tilde = if hid >= 0.0 { hid + 0.5 } else { sigmoid(hid) };
         h[j] += sigmoid(gate) * (h_tilde - h[j]);
         let s = sigmoid(proj);
         out[j] = s * h[j] + (1.0 - s) * x[j];
     }
-    out
-}
-
-/// PufferLib 5.0 CartPole step as run by the GPU trainer (not the Gymnasium formula).
-/// Returns the next `[x, x_dot, theta, theta_dot]` and whether it is terminal.
-#[must_use]
-pub fn cartpole_step(s: [f32; 4], action: u32) -> ([f32; 4], bool) {
-    let force = if action == 1 { 10.0 } else { -10.0 };
-    let [x, xd, th, thd] = s;
-    let (sin, cos) = (th.sin(), th.cos());
-    let tmp = (force + 1.2 * thd * thd * sin) / 1.1;
-    let thacc = (9.8 * sin - cos * tmp) / (0.5 * (1.333_333_4 - cos * cos));
-    let xacc = tmp - 1.2 * thacc * cos / 1.1;
-    let tau = 0.02;
-    let next = [
-        x + tau * xd,
-        xd + tau * xacc,
-        th + tau * thd,
-        thd + tau * thacc,
-    ];
-    let terminal = next[0].abs() > 2.4 || next[2].abs() > 0.209_439_52;
-    (next, terminal)
 }
 
 #[cfg(test)]
@@ -1426,6 +1502,24 @@ mod tests {
         assert!(PolicyWeights::load(&path).is_err());
         w.save(&path).unwrap();
         assert_eq!(PolicyWeights::load(&path).unwrap(), w);
+
+        // v2 checkpoint with hidden = 64, obs_stride = 64.
+        let w64 = PolicyWeights::with_dims(
+            64,
+            64,
+            vec![0.01; 64 * 64],
+            vec![-0.02; 2 * 64 * 256],
+            vec![0.03; 64 * 16],
+        )
+        .unwrap();
+        let path64 = dir.path().join("p64.policy");
+        w64.save(&path64).unwrap();
+        let loaded64 = PolicyWeights::load(&path64).unwrap();
+        assert_eq!(loaded64, w64);
+        let mut pol64 = HostPolicy::new(loaded64);
+        let (logits, val) = pol64.forward_slice(&[0.5; 48], 9, true);
+        assert_eq!(logits.len(), 9);
+        assert!(logits.iter().all(|v| v.is_finite()) && val.is_finite());
 
         fs::write(&path, b"OPRNTPOL\x01\0\0\0 \0\0\0short").unwrap();
         assert!(PolicyWeights::load(&path).is_err());

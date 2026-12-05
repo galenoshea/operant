@@ -14,7 +14,7 @@ workspace = true
 
 [features]
 default = []
-train = ["operant/cuda"]
+train = ["operant/cuda", "operant-envs/cuda"]
 
 [dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [
@@ -27,3 +27,4 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "x11",
 ] }
 operant = { path = "../operant", default-features = false }
+operant-envs = { path = "../operant-envs", default-features = false }

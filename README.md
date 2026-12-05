@@ -21,7 +21,7 @@ captured CUDA graphs. The trainer pairs PPO and Muon with pluggable policies
 Rust and compiled with the
 [NVIDIA CUDA Rust stack](https://github.com/NVIDIA/cuda-rust).
 
-`v0.4.0-alpha.0` is in active development. The project's longer-term scope
+`v0.4.0-alpha.1` is in active development. The project's longer-term scope
 includes agentic training and high-throughput inference.
 
 ## Quickstart
@@ -35,7 +35,7 @@ Run both commands from the repository root.
 
 ```sh
 cargo train
-cargo run --release --example watch
+cargo run --release -p operant-envs --example watch
 ```
 
 Or train the GPU-native **Lunar Lander** on CUDA and watch it in a Bevy 2D window (the Bevy viewer compiles without CUDA on macOS/Windows/Linux):
@@ -94,7 +94,11 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 
 ## Development
 
-The library, examples, and GPU integration tests live in [`crates/operant/`](crates/operant/).
+The workspace is split into three crates:
+- [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, and `HostPolicy` (zero bundled games)
+- [`crates/operant-envs/`](crates/operant-envs/) — reference GPU + CPU environments (`CartPole`, `LunarLander`) and terminal examples
+- [`crates/operant-lander/`](crates/operant-lander/) — cross-platform Bevy 2D Lunar Lander viewer (zero CUDA required)
+
 Run the workspace checks from the repository root.
 
 ```sh
