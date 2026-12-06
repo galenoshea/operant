@@ -65,22 +65,6 @@ cargo run --release -p operant-envs --example watch
   ```
 - **Controls:** `q`, `Esc`, or `Ctrl-C` quits.
 
-### Lunar Lander Bevy 2D viewer & trainer (`operant-lander`)
-
-```sh
-# Train on a CUDA GPU machine (saves checkpoints/lunar_lander.policy in ~0.4s after JIT):
-cargo lander --features train -- --train-only
-
-# Watch natively in a Bevy 2D window (zero CUDA required — runs on macOS, Windows, or Linux):
-cargo lander
-```
-
-`cargo lander` is an alias in [.cargo/config.toml](../.cargo/config.toml) for `cargo run --profile viewer -p operant-lander`.
-
-- By default `operant-lander` builds with `operant` (`default-features = false`, pure CPU `HostPolicy` + `lunar_lander_step`), so you can train on a headless Linux GPU server, copy `checkpoints/lunar_lander.policy` to your Mac/PC, and run `cargo lander` natively at 60–120 FPS with no CUDA installed locally.
-- Pass `--features train -- --train` on a desktop CUDA machine to train and immediately open the window, `-- --checkpoint PATH` for a custom file, or `-- --manual` to fly manually.
-- **Controls:** `Space` pause, `R` new drop, `M` toggle Autopilot/Manual (`WASD`/Arrow keys), `1`/`2`/`3` speed (`0.5×`/`1×`/`2×`), `Q`/`Esc` quit.
-
 ---
 
 ## 3. Using `operant` as a Rust Library

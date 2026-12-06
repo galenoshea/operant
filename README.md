@@ -38,16 +38,6 @@ cargo train
 cargo run --release -p operant-envs --example watch
 ```
 
-Or train the GPU-native **Lunar Lander** on CUDA and watch it in a Bevy 2D window (the Bevy viewer compiles without CUDA on macOS/Windows/Linux):
-
-```sh
-# Train on your CUDA machine (saves checkpoints/lunar_lander.policy)
-cargo lander --features train -- --train-only
-
-# Watch natively in Bevy (no CUDA needed — copy the .policy file to your laptop if training remotely)
-cargo lander
-```
-
 `cargo train` opens a live terminal dashboard and saves a policy to
 `checkpoints/cartpole.policy` when training ends. Training JIT-compiles the GPU
 kernels at startup. Press `q` to stop training early and save the current policy.
@@ -94,10 +84,9 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 
 ## Development
 
-The workspace is split into three crates:
-- [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, and `HostPolicy` (zero bundled games)
+The workspace is split into two crates:
+- [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, `HostPolicy`, and zero-dep observability (`ConsoleReporter`, `JsonlWriter`, `HtmlReport`)
 - [`crates/operant-envs/`](crates/operant-envs/) — reference GPU + CPU environments (`CartPole`, `LunarLander`) and terminal examples
-- [`crates/operant-lander/`](crates/operant-lander/) — cross-platform Bevy 2D Lunar Lander viewer (zero CUDA required)
 
 Run the workspace checks from the repository root.
 

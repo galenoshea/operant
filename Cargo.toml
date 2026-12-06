@@ -37,8 +37,3 @@ strip = "symbols"
 [profile.bench]
 inherits = "release"
 debug = true
-
-[profile.viewer]
-inherits = "release"
-lto = "thin"
-codegen-units = 16
