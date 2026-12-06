@@ -11,6 +11,7 @@ use std::sync::Arc;
 use cuda_async::cuda_graph::Scope;
 use cuda_async::error::DeviceError;
 
+pub use crate::metrics::{MAX_METRICS, MetricAgg, MetricSpec, SlotTag, metric_stride};
 use crate::{CudaStream, GpuTensor, Result};
 
 /// Alignment width for padded observation tiles and decoder/action-mask rows (`16`).
@@ -32,6 +33,11 @@ pub struct StepIo<'a> {
     pub truncated: &'a mut GpuTensor<f32>,
     /// `[N, ROW]` `1.0` = legal action; preset to all-ones, so envs without masks can ignore it.
     pub mask: &'a mut GpuTensor<f32>,
+    /// Optional `[N, metric_stride]` per-step custom environment metrics buffer.
+    ///
+    /// `Some` when [`Env::metric_specs`] is non-empty (`metric_stride = metric_specs().len().next_power_of_two()`);
+    /// `None` otherwise (zero allocation and zero kernel overhead).
+    pub metrics: Option<&'a mut GpuTensor<f32>>,
 }
 
 impl StepIo<'_> {
@@ -60,6 +66,20 @@ impl StepIo<'_> {
                 )));
             }
         }
+        if let Some(metrics) = self.metrics.as_deref() {
+            let s = metrics.shape();
+            let valid_cols = s.len() == 2
+                && s[0] == slots as i32
+                && s[1] >= 1
+                && (s[1] as usize) <= MAX_METRICS
+                && (s[1] as usize).is_power_of_two();
+            if !valid_cols || metrics.strides() != [s[1], 1] {
+                return Err(DeviceError::Launch(format!(
+                    "environment metrics must be contiguous with shape [{slots}, M] (M in {{1,2,4,8,16}}), got shape {s:?} and strides {:?}",
+                    metrics.strides()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -81,6 +101,24 @@ pub trait Env {
     /// per-step masks on unmasked environments.
     fn uses_action_mask(&self) -> bool {
         false
+    }
+    /// Optional custom GPU metrics (`0..=16`) written per step into `io.metrics`.
+    ///
+    /// When non-empty, the trainer allocates a `[num_envs, metric_stride]` tensor (where
+    /// `metric_stride = metric_specs().len().next_power_of_two()`), accumulates per-episode totals
+    /// on the GPU, and exposes aggregated global and per-tag means in [`crate::metrics::PpoStats`].
+    fn metric_specs(&self) -> &[MetricSpec] {
+        &[]
+    }
+    /// Optional static grouping axes over slots `0..num_envs()` (e.g. map, agent role, difficulty).
+    ///
+    /// Aggregated on CPU inside [`crate::ppo::Ppo::read_stats`] with zero GPU hot-path overhead.
+    fn slot_tags(&self) -> Vec<SlotTag> {
+        Vec::new()
+    }
+    /// Optional human-readable names for discrete actions `0..n_actions()`.
+    fn action_names(&self) -> &[&str] {
+        &[]
     }
     /// Writes every slot's initial observation (and mask, if used) into `io`. Called once, before any graph capture.
     /// Write into the given tensors; never replace them, and don't drop device tensors here: cuda-core frees them

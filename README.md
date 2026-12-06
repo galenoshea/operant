@@ -21,7 +21,7 @@ captured CUDA graphs. The trainer pairs PPO and Muon with pluggable policies
 Rust and compiled with the
 [NVIDIA CUDA Rust stack](https://github.com/NVIDIA/cuda-rust).
 
-`v0.4.0-alpha.1` is in active development. The project's longer-term scope
+`v0.4.0-alpha.2` is in active development. The project's longer-term scope
 includes agentic training and high-throughput inference.
 
 ## Quickstart

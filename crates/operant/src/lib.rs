@@ -11,6 +11,8 @@
 pub mod env;
 #[cfg(feature = "cuda")]
 pub mod kernels;
+pub mod log;
+pub mod metrics;
 pub mod policy;
 #[cfg(feature = "cuda")]
 pub mod ppo;
@@ -29,13 +31,15 @@ pub use cutile::tensor::Tensor as GpuTensor;
 #[cfg(feature = "cuda")]
 use cutile::prelude::*;
 
-/// Errors returned by the trainer, envs and helpers.
+/// Errors returned by the trainer, envs, reporters and helpers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// A CUDA driver, allocation, JIT-compile or graph operation failed.
     Cuda(String),
     /// Invalid configuration, shape or input.
     Config(String),
+    /// A filesystem or stream I/O operation failed.
+    Io(String),
 }
 
 impl core::fmt::Display for Error {
@@ -43,7 +47,14 @@ impl core::fmt::Display for Error {
         match self {
             Self::Cuda(m) => write!(f, "CUDA error: {m}"),
             Self::Config(m) => write!(f, "invalid config: {m}"),
+            Self::Io(m) => write!(f, "I/O error: {m}"),
         }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
     }
 }
 

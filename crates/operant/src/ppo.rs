@@ -16,6 +16,7 @@
 use core::any::Any;
 use core::marker::PhantomData;
 use std::sync::Arc;
+use std::time::Instant;
 
 use cuda_async::cuda_graph::Scope;
 use cuda_async::error::DeviceError;
@@ -25,8 +26,13 @@ use cutile::prelude::*;
 
 use crate::env::{Env, ROW, StepIo};
 use crate::kernels::{
-    ep_totals_f64, loss_sums, lr_sched, ppo_seq, ppo_seq_cat, sample_categorical,
+    accum_metrics, ep_totals_f64, loss_sums, lr_sched, ppo_seq, ppo_seq_cat, sample_categorical,
 };
+pub use crate::metrics::{
+    EpisodeStats, MetricAgg, MetricSpec, MetricValue, PpoStats, SlotTag, TagAxisStats,
+    TagGroupStats,
+};
+use crate::metrics::{MAX_METRICS, metric_stride};
 use crate::policy::{
     BackwardCtx, Elem, ForwardCtx, FusedRolloutCtx, MinGru, Policy, PolicyBuildSpec, PolicyState,
     PolicyWeights,
@@ -190,30 +196,6 @@ impl PpoConfig {
     }
 }
 
-/// Mean length and undiscounted return over episodes completed since the previous [`Ppo::read_stats`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct EpisodeStats {
-    /// Mean completed episode length.
-    pub mean_len: f32,
-    /// Mean completed undiscounted episode return.
-    pub mean_return: f32,
-}
-
-/// Completed-episode means and losses (all from the last iteration / minibatch).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PpoStats {
-    /// `Some` when at least one episode completed since the previous [`Ppo::read_stats`]; `None` otherwise.
-    pub episodes: Option<EpisodeStats>,
-    /// Policy loss of the last minibatch.
-    pub policy_loss: f32,
-    /// Value loss of the last minibatch.
-    pub value_loss: f32,
-    /// Entropy of the last minibatch.
-    pub entropy: f32,
-    /// Approximate KL of the last minibatch.
-    pub approx_kl: f32,
-}
-
 fn g(v: &[usize]) -> Vec<String> {
     v.iter().map(ToString::to_string).collect()
 }
@@ -294,7 +276,7 @@ impl<A: Elem> LearnerScratch<A> {
     }
 }
 
-/// Records one `T`-step rollout: per step, policy inference + action sampling + env step.
+/// Records one `T`-step rollout: per step, policy inference + action sampling + optional metric accumulation + env step.
 #[allow(clippy::too_many_arguments)]
 fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
     s: &Scope,
@@ -303,6 +285,7 @@ fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
     env: &mut E,
     io: &mut StepTensors,
     pst: &mut GpuTensor<f32>,
+    metric_accum: &mut Option<MetricAccum>,
     step_dec: &mut GpuTensor<f32>,
     slot: &mut Slot<A>,
     policy: &mut S,
@@ -359,6 +342,22 @@ fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
                         .generics(generics),
                     )?;
                 }
+            }
+        }
+        if let (Some(ma), Some(step_m)) = (metric_accum.as_mut(), io.metrics.as_ref()) {
+            // SAFETY: `agents % RBM == 0`, `m_cur`/`m_tot`/`step_m` have shape `[agents, ma.stride]`,
+            // and `term`/`trunc` have shape `[agents, 1]`.
+            unsafe {
+                s.record(
+                    accum_metrics(
+                        (&mut ma.m_cur).partition([RBM, ma.stride]),
+                        (&mut ma.m_tot).partition([RBM, ma.stride]),
+                        step_m,
+                        &io.term,
+                        &io.trunc,
+                    )
+                    .generics(g(&[RBM, ma.stride])),
+                )?;
             }
         }
         let mut step_io = io.io();
@@ -501,6 +500,7 @@ fn capture<E: Env, M: Policy, A: Elem>(
     policy_spec: &M,
     io: &mut StepTensors,
     pst: &mut GpuTensor<f32>,
+    metric_accum: &mut Option<MetricAccum>,
     stats: &mut GpuTensor<f32>,
 ) -> Result<(ExecMode, Box<dyn Retained>)> {
     let async_rollout = hp.cfg.execution == Execution::Async;
@@ -533,6 +533,7 @@ fn capture<E: Env, M: Policy, A: Elem>(
                 env,
                 io,
                 pst,
+                metric_accum,
                 &mut scratch.step_dec,
                 &mut slot,
                 &mut policy,
@@ -570,6 +571,7 @@ fn capture<E: Env, M: Policy, A: Elem>(
                 env,
                 io,
                 pst,
+                metric_accum,
                 &mut scratch.step_dec,
                 slot,
                 &mut policy,
@@ -636,6 +638,7 @@ struct StepTensors {
     term: GpuTensor<f32>,
     trunc: GpuTensor<f32>,
     mask: GpuTensor<f32>,
+    metrics: Option<GpuTensor<f32>>,
 }
 
 impl StepTensors {
@@ -647,26 +650,60 @@ impl StepTensors {
             terminated: &mut self.term,
             truncated: &mut self.trunc,
             mask: &mut self.mask,
+            metrics: self.metrics.as_mut(),
+        }
+    }
+
+    /// Borrow for `Env::reset` with `metrics: None` so `metrics` remains zeroed before step 0.
+    fn reset_io(&mut self) -> StepIo<'_> {
+        StepIo {
+            obs: &mut self.obs,
+            actions: &self.act,
+            rewards: &mut self.rew,
+            terminated: &mut self.term,
+            truncated: &mut self.trunc,
+            mask: &mut self.mask,
+            metrics: None,
         }
     }
 }
 
+/// Optional GPU accumulator buffers for custom environment metrics (`K in 1..=16`).
+struct MetricAccum {
+    m_cur: GpuTensor<f32>,
+    m_tot: GpuTensor<f32>,
+    stride: usize,
+}
+
 /// GPU PPO trainer generic over an [`Env`] and [`Policy`] (defaults to [`MinGru`]).
 ///
-/// The captured graphs hold raw device pointers into every `_`-prefixed field; they live as long as the graphs.
+/// The captured graphs hold raw device pointers into every retained device buffer; they live as long as the graphs.
 pub struct Ppo<E: Env, M: Policy = MinGru> {
     cfg: PpoConfig,
     stream: Arc<CudaStream>,
     _env: E,
-    _io: StepTensors,
-    _pst: GpuTensor<f32>,
+    io: StepTensors,
+    pst: GpuTensor<f32>,
+    metric_accum: Option<MetricAccum>,
     _stats: GpuTensor<f32>,
     loss_m: GpuTensor<f32>,
     ep_m: GpuTensor<f64>,
     stats_graph: CudaGraph<()>,
     bufs: Box<dyn Retained>,
-    /// Episode length / count / return totals at the previous `read_stats`.
+    /// Episode length / count / return totals at the previous `read_stats` (fast path).
     prev: [f64; 3],
+    /// Per-slot `[tot_len, tot_count, tot_ret]` at the previous `read_stats` (when tags or custom metrics are active).
+    prev_slot_ep: Vec<[f64; 3]>,
+    /// Per-slot `[tot_m_0, ..., tot_m_{K-1}]` at the previous `read_stats` (when custom metrics are active).
+    prev_slot_m: Vec<f64>,
+    metric_specs: Vec<MetricSpec>,
+    slot_tags: Vec<SlotTag>,
+    action_names: Vec<String>,
+    n_actions: usize,
+    total_epochs: f32,
+    iter_count: usize,
+    last_read_iter: usize,
+    last_read_time: Instant,
     mode: ExecMode,
     _policy: PhantomData<M>,
 }
@@ -719,8 +756,45 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         }
         let obs_stride = obs_dim.next_power_of_two().max(ROW);
         let (a, mb, t) = (cfg.agents, cfg.mb_agents(), cfg.horizon);
+
+        // Validate optional observability metadata before any GPU allocation.
+        let metric_specs: Vec<MetricSpec> = env.metric_specs().to_vec();
+        if metric_specs.len() > MAX_METRICS {
+            return bad(format!(
+                "env declared {} metrics; at most {MAX_METRICS} supported",
+                metric_specs.len()
+            ));
+        }
+        for (i, spec) in metric_specs.iter().enumerate() {
+            if spec.name.is_empty() {
+                return bad(format!("env metric at index {i} has an empty name"));
+            }
+            if metric_specs[..i].iter().any(|prev| prev.name == spec.name) {
+                return bad(format!("duplicate env metric name '{}'", spec.name));
+            }
+        }
+        let slot_tags = env.slot_tags();
+        for (i, tag) in slot_tags.iter().enumerate() {
+            tag.validate(a)?;
+            if slot_tags[..i].iter().any(|prev| prev.axis == tag.axis) {
+                return bad(format!("duplicate SlotTag axis '{}'", tag.axis));
+            }
+        }
+        let action_names: Vec<String> = env
+            .action_names()
+            .iter()
+            .map(|&name| name.to_string())
+            .collect();
+        if !action_names.is_empty() && action_names.len() != n_act {
+            return bad(format!(
+                "env action_names has {} entries, expected 0 or {n_act}",
+                action_names.len()
+            ));
+        }
+
         let nb = mb / B_BLK;
         let uses_action_mask = env.uses_action_mask();
+        let total_epochs = (cfg.total_timesteps as f32 / (a * t) as f32).max(1.0);
         let hp = Hyper {
             cfg,
             num_mb: a / mb,
@@ -733,8 +807,24 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             n_actions: n_act,
             uses_action_mask,
             use_cat: n_act != 2 || uses_action_mask,
-            total_epochs: (cfg.total_timesteps as f32 / (a * t) as f32).max(1.0),
+            total_epochs,
             inv_nt: 1.0 / (mb * t) as f32,
+        };
+
+        let m_stride = metric_stride(metric_specs.len());
+        let metrics_step = if m_stride > 0 {
+            Some(zeros(stream, &[a, m_stride])?)
+        } else {
+            None
+        };
+        let mut metric_accum = if m_stride > 0 {
+            Some(MetricAccum {
+                m_cur: zeros(stream, &[a, m_stride])?,
+                m_tot: zeros(stream, &[a, m_stride])?,
+                stride: m_stride,
+            })
+        } else {
+            None
         };
 
         // Env step I/O (no reward / terminal before the first step, all actions legal) and policy bookkeeping.
@@ -745,16 +835,17 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             term: zeros(stream, &[a, 1])?,
             trunc: zeros(stream, &[a, 1])?,
             mask: tensor_from_host(stream, &vec![1.0; a * ROW], &[a, ROW])?,
+            metrics: metrics_step,
         };
-        env.reset(stream, &mut io.io())?;
+        env.reset(stream, &mut io.reset_io())?;
         io.io().validate(a, obs_stride).map_err(map_cuda_err)?;
         let (mut pst, mut stats) = (zeros(stream, &[a, 8])?, zeros(stream, &[mb, ROW])?);
-        let (mut loss_m, mut ep_m) = (zeros(stream, &[4])?, zeros(stream, &[4])?);
+        let (mut loss_m, mut ep_m) = (zeros(stream, &[ROW])?, zeros(stream, &[4])?);
 
         let bs_mb = 1usize << mb.trailing_zeros().min(12);
         let bs_a = 1usize << a.trailing_zeros().min(12);
         let stats_graph = CudaGraph::scope(stream, |s| {
-            s.record(loss_sums((&mut loss_m).partition([4]), &stats).generics(g(&[bs_mb, mb])))?;
+            s.record(loss_sums((&mut loss_m).partition([ROW]), &stats).generics(g(&[bs_mb, mb])))?;
             // SAFETY: `a` is a multiple of `bs_a` and `pst` has shape `[a, 8]`.
             let ep_op = unsafe { ep_totals_f64((&mut ep_m).partition([4]), &pst) };
             s.record(ep_op.generics(g(&[bs_a, a])))?;
@@ -764,25 +855,62 @@ impl<E: Env, M: Policy> Ppo<E, M> {
 
         let (mode, bufs) = match cfg.precision {
             Precision::Bf16 => capture::<E, M, bf16>(
-                stream, &hp, &mut env, &policy, &mut io, &mut pst, &mut stats,
+                stream,
+                &hp,
+                &mut env,
+                &policy,
+                &mut io,
+                &mut pst,
+                &mut metric_accum,
+                &mut stats,
             )?,
             Precision::Fp32 => capture::<E, M, f32>(
-                stream, &hp, &mut env, &policy, &mut io, &mut pst, &mut stats,
+                stream,
+                &hp,
+                &mut env,
+                &policy,
+                &mut io,
+                &mut pst,
+                &mut metric_accum,
+                &mut stats,
             )?,
+        };
+
+        let use_per_slot = !slot_tags.is_empty() || !metric_specs.is_empty();
+        let prev_slot_ep = if use_per_slot {
+            vec![[0.0; 3]; a]
+        } else {
+            Vec::new()
+        };
+        let prev_slot_m = if metric_specs.is_empty() {
+            Vec::new()
+        } else {
+            vec![0.0; a * metric_specs.len()]
         };
 
         Ok(Self {
             cfg,
             stream: Arc::clone(stream),
             _env: env,
-            _io: io,
-            _pst: pst,
+            io,
+            pst,
+            metric_accum,
             _stats: stats,
             loss_m,
             ep_m,
             stats_graph,
             bufs,
             prev: [0.0; 3],
+            prev_slot_ep,
+            prev_slot_m,
+            metric_specs,
+            slot_tags,
+            action_names,
+            n_actions: n_act,
+            total_epochs,
+            iter_count: 0,
+            last_read_iter: 0,
+            last_read_time: Instant::now(),
             mode,
             _policy: PhantomData,
         })
@@ -814,7 +942,7 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             ExecMode::Sync { graph } => {
                 // SAFETY: `Ppo` retains `graph` and every buffer it points into, and synchronizes
                 // `self.stream` in `Drop`, `synchronize`, `read_stats`, and `policy_weights`.
-                unsafe { graph.launch().async_on(&self.stream) }.map_err(map_cuda_err)
+                unsafe { graph.launch().async_on(&self.stream) }.map_err(map_cuda_err)?;
             }
             ExecMode::Async(ax) => {
                 let read_slot = ax.ready_slot;
@@ -844,9 +972,10 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                     self.stream.wait(&ax.ev_r).map_err(map_cuda_err)?;
                 }
                 ax.ready_slot = write_slot;
-                Ok(())
             }
         }
+        self.iter_count += 1;
+        Ok(())
     }
 
     /// Blocks until all enqueued GPU iterations have finished.
@@ -864,27 +993,240 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         self.stream.synchronize().map_err(map_cuda_err)
     }
 
-    /// Means over episodes completed since the last call, plus last-minibatch losses (48-byte D2H).
+    /// Cosine learning rate matching the on-device `lr_sched` kernel at the latest iteration.
+    #[must_use]
+    fn current_lr(&self) -> f32 {
+        let base = self.cfg.lr;
+        let min_lr = base * self.cfg.min_lr_ratio;
+        let i = self.iter_count.saturating_sub(1) as f32;
+        let u = i / self.total_epochs;
+        min_lr + 0.5 * (base - min_lr) * (1.0 + (core::f32::consts::PI * u).cos())
+    }
+
+    /// Reads completed-episode stats, PPO diagnostics, live action distribution, custom environment
+    /// metrics, and multi-axis [`SlotTag`] breakdowns since the previous call.
+    ///
+    /// When the environment declares neither `slot_tags()` nor `metric_specs()`, episode totals
+    /// use the 32-byte device-reduced fast path.
     pub fn read_stats(&mut self) -> Result<PpoStats> {
         self.stats_graph
             .launch()
             .sync_on(&self.stream)
             .map_err(map_cuda_err)?;
-        let ep = tensor_to_host(&self.ep_m, &self.stream)?;
-        let [dl, dc, dr] = [0, 1, 2].map(|i| ep[i] - self.prev[i]);
-        self.prev = [ep[0], ep[1], ep[2]];
+
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_read_time).as_secs_f64();
+        let d_iters = self.iter_count.saturating_sub(self.last_read_iter);
+        let sps = if dt > 0.0 && d_iters > 0 {
+            (d_iters as u64 * self.steps_per_iteration()) as f64 / dt
+        } else {
+            0.0
+        };
+        self.last_read_iter = self.iter_count;
+        self.last_read_time = now;
+
         let l = tensor_to_host(&self.loss_m, &self.stream)?;
-        Ok(PpoStats {
-            episodes: (dc > 0.0).then_some(EpisodeStats {
+        let mean_ret = f64::from(l[5]);
+        let mean_ret2 = f64::from(l[6]);
+        let mean_err2 = f64::from(l[7]);
+        let mean_err = f64::from(l[8]);
+        let var_ret = (mean_ret2 - mean_ret * mean_ret).max(0.0);
+        let var_err = (mean_err2 - mean_err * mean_err).max(0.0);
+        let explained_var = if var_ret > 1e-8 {
+            (1.0 - var_err / var_ret) as f32
+        } else {
+            0.0
+        };
+
+        let action_dist = if self.iter_count > 0 {
+            let acts = tensor_to_host(&self.io.act, &self.stream)?;
+            let mut counts = vec![0u64; self.n_actions];
+            for &a_val in &acts {
+                let idx = a_val.round() as isize;
+                if let Ok(u) = usize::try_from(idx)
+                    && u < self.n_actions
+                {
+                    counts[u] += 1;
+                }
+            }
+            let inv_a = 1.0 / (self.cfg.agents as f32);
+            counts.into_iter().map(|c| c as f32 * inv_a).collect()
+        } else {
+            Vec::new()
+        };
+
+        let (episodes, metrics, tags) = if self.slot_tags.is_empty() && self.metric_specs.is_empty()
+        {
+            let ep = tensor_to_host(&self.ep_m, &self.stream)?;
+            let [dl, dc, dr] = [0, 1, 2].map(|i| ep[i] - self.prev[i]);
+            self.prev = [ep[0], ep[1], ep[2]];
+            let episodes = (dc > 0.0).then_some(EpisodeStats {
+                count: dc.round().max(0.0) as u64,
                 mean_len: (dl / dc) as f32,
                 mean_return: (dr / dc) as f32,
-            }),
+            });
+            (episodes, Vec::new(), Vec::new())
+        } else {
+            self.read_per_slot_stats()?
+        };
+
+        Ok(PpoStats {
+            iter: self.iter_count,
+            total_steps: self.iter_count as u64 * self.steps_per_iteration(),
+            sps,
+            lr: self.current_lr(),
+            episodes,
             policy_loss: l[0],
             value_loss: l[1],
             entropy: l[2],
             approx_kl: l[3],
+            clip_frac: l[4],
+            explained_var,
+            action_names: self.action_names.clone(),
+            action_dist,
+            metrics,
+            tags,
         })
     }
+
+    /// Aggregates per-slot episode totals and custom GPU metrics globally and across all `slot_tags`.
+    fn read_per_slot_stats(
+        &mut self,
+    ) -> Result<(Option<EpisodeStats>, Vec<MetricValue>, Vec<TagAxisStats>)> {
+        let a = self.cfg.agents;
+        let k = self.metric_specs.len();
+        let pst_h = tensor_to_host(&self.pst, &self.stream)?;
+        let (m_tot_h, m_stride) = match &self.metric_accum {
+            Some(ma) => (tensor_to_host(&ma.m_tot, &self.stream)?, ma.stride),
+            None => (Vec::new(), 0),
+        };
+
+        let mut g_ep = [0.0f64; 3];
+        let mut g_m = vec![0.0f64; k];
+        let mut axis_ep: Vec<Vec<[f64; 3]>> = self
+            .slot_tags
+            .iter()
+            .map(|t| vec![[0.0; 3]; t.labels.len()])
+            .collect();
+        let mut axis_m: Vec<Vec<f64>> = self
+            .slot_tags
+            .iter()
+            .map(|t| vec![0.0; t.labels.len() * k])
+            .collect();
+
+        for slot in 0..a {
+            let base = slot * 8;
+            let tot = [
+                f64::from(pst_h[base + 4]),
+                f64::from(pst_h[base + 5]),
+                f64::from(pst_h[base + 6]),
+            ];
+            let prev = self.prev_slot_ep[slot];
+            let dl = tot[0] - prev[0];
+            let dc = tot[1] - prev[1];
+            let dr = tot[2] - prev[2];
+            self.prev_slot_ep[slot] = tot;
+
+            g_ep[0] += dl;
+            g_ep[1] += dc;
+            g_ep[2] += dr;
+
+            for (ax_i, tag) in self.slot_tags.iter().enumerate() {
+                let gid = usize::from(tag.slot_ids[slot]);
+                axis_ep[ax_i][gid][0] += dl;
+                axis_ep[ax_i][gid][1] += dc;
+                axis_ep[ax_i][gid][2] += dr;
+            }
+
+            if k > 0 {
+                let m_base = slot * m_stride;
+                let p_base = slot * k;
+                for m_i in 0..k {
+                    let cur_m = f64::from(m_tot_h[m_base + m_i]);
+                    let dm = cur_m - self.prev_slot_m[p_base + m_i];
+                    self.prev_slot_m[p_base + m_i] = cur_m;
+                    g_m[m_i] += dm;
+                    for (ax_i, tag) in self.slot_tags.iter().enumerate() {
+                        let gid = usize::from(tag.slot_ids[slot]);
+                        axis_m[ax_i][gid * k + m_i] += dm;
+                    }
+                }
+            }
+        }
+
+        let (episodes, metrics) = finalize_group(g_ep, &g_m, &self.metric_specs);
+        let tags = self
+            .slot_tags
+            .iter()
+            .enumerate()
+            .map(|(ax_i, tag)| {
+                let groups = tag
+                    .labels
+                    .iter()
+                    .enumerate()
+                    .map(|(gid, label)| {
+                        let m_slice = if k > 0 {
+                            &axis_m[ax_i][gid * k..(gid + 1) * k]
+                        } else {
+                            &[]
+                        };
+                        let (ep, mv) =
+                            finalize_group(axis_ep[ax_i][gid], m_slice, &self.metric_specs);
+                        TagGroupStats {
+                            label: label.clone(),
+                            episodes: ep,
+                            metrics: mv,
+                        }
+                    })
+                    .collect();
+                TagAxisStats {
+                    axis: tag.axis.clone(),
+                    groups,
+                }
+            })
+            .collect();
+
+        Ok((episodes, metrics, tags))
+    }
+}
+
+/// Converts raw `[delta_len, delta_count, delta_ret]` and custom metric deltas into typed summaries.
+fn finalize_group(
+    ep: [f64; 3],
+    m_sums: &[f64],
+    specs: &[MetricSpec],
+) -> (Option<EpisodeStats>, Vec<MetricValue>) {
+    let [dl, dc, dr] = ep;
+    if dc <= 0.0 {
+        return (None, Vec::new());
+    }
+    let episodes = Some(EpisodeStats {
+        count: dc.round().max(0.0) as u64,
+        mean_len: (dl / dc) as f32,
+        mean_return: (dr / dc) as f32,
+    });
+    let metrics = specs
+        .iter()
+        .zip(m_sums)
+        .map(|(spec, &ms)| {
+            let value = match spec.agg {
+                MetricAgg::Sum => (ms / dc) as f32,
+                MetricAgg::Mean => {
+                    if dl > 0.0 {
+                        (ms / dl) as f32
+                    } else {
+                        0.0
+                    }
+                }
+            };
+            MetricValue {
+                name: spec.name.to_string(),
+                agg: spec.agg,
+                value,
+            }
+        })
+        .collect();
+    (episodes, metrics)
 }
 
 impl<E: Env, M: Policy> Drop for Ppo<E, M> {

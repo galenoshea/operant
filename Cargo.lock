@@ -4093,7 +4093,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "operant"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "cuda-async",
  "cuda-core",
@@ -4103,7 +4103,7 @@ dependencies = [
 
 [[package]]
 name = "operant-envs"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "cuda-async",
  "cuda-core",
@@ -4114,7 +4114,7 @@ dependencies = [
 
 [[package]]
 name = "operant-lander"
-version = "0.4.0-alpha.1"
+version = "0.4.0-alpha.2"
 dependencies = [
  "bevy",
  "operant",

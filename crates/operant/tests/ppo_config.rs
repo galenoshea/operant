@@ -126,6 +126,7 @@ fn rejects_invalid_tensor_shapes_before_gpu_launch() {
         terminated: &mut terminated,
         truncated: &mut truncated,
         mask: &mut mask,
+        metrics: None,
     };
     assert!(io.validate(16, ROW).is_err());
 }

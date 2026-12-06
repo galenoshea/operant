@@ -36,6 +36,7 @@ fn gpu_and_cpu_lunar_lander_physics_match() {
             terminated: &mut term,
             truncated: &mut trunc,
             mask: &mut mask,
+            metrics: None,
         };
         env.reset(&stream, &mut io).expect("reset");
     }
@@ -75,6 +76,7 @@ fn gpu_and_cpu_lunar_lander_physics_match() {
                 terminated: &mut term,
                 truncated: &mut trunc,
                 mask: &mut mask,
+                metrics: None,
             };
             env.record_step(scope, &mut io)
         })

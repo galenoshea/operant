@@ -546,7 +546,7 @@ mod k {
         let gm: Tile<f32, { [B, 1] }> = gamma.broadcast(c1);
         let lm: Tile<f32, { [B, 1] }> = lambda.broadcast(c1);
         let z2: Tile<f32, { [B, 2] }> = constant(0.0f32, shape![B, 2]);
-        let z8: Tile<f32, { [B, 8] }> = constant(0.0f32, shape![B, 8]);
+        let z4: Tile<f32, { [B, 4] }> = constant(0.0f32, shape![B, 4]);
 
         let mut next_v: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut next_r: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
@@ -557,6 +557,10 @@ mod k {
         let mut s_en: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut s_kl: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut s_cf: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_ret: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_ret2: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_err: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_err2: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut gp16 = gdec_o.partition_mut(shape![1, 16, 16]);
 
         for cc in 0i32..TC {
@@ -703,26 +707,42 @@ mod k {
             let cf3: Tile<f32, { [4, B, 1] }> =
                 (select(gt_tile(absf(ratio - one16), clipk16), one16, zero16) * invn16)
                     .reshape(shape![4, B, 1]);
+            let ret3: Tile<f32, { [4, B, 1] }> = (ret * invn16).reshape(shape![4, B, 1]);
+            let ret23: Tile<f32, { [4, B, 1] }> = (ret * ret * invn16).reshape(shape![4, B, 1]);
+            let err3: Tile<f32, { [4, B, 1] }> = (adv * invn16).reshape(shape![4, B, 1]);
+            let err23: Tile<f32, { [4, B, 1] }> = (vu * invn16).reshape(shape![4, B, 1]);
             let pg_s: Tile<f32, { [B, 1] }> = reduce_sum(pg3, 0i32);
             let vf_s: Tile<f32, { [B, 1] }> = reduce_sum(vf3, 0i32);
             let en_s: Tile<f32, { [B, 1] }> = reduce_sum(en3, 0i32);
             let kl_s: Tile<f32, { [B, 1] }> = reduce_sum(kl3, 0i32);
             let cf_s: Tile<f32, { [B, 1] }> = reduce_sum(cf3, 0i32);
+            let ret_s: Tile<f32, { [B, 1] }> = reduce_sum(ret3, 0i32);
+            let ret2_s: Tile<f32, { [B, 1] }> = reduce_sum(ret23, 0i32);
+            let err_s: Tile<f32, { [B, 1] }> = reduce_sum(err3, 0i32);
+            let err2_s: Tile<f32, { [B, 1] }> = reduce_sum(err23, 0i32);
             s_pg = s_pg + pg_s;
             s_vf = s_vf + vf_s;
             s_en = s_en + en_s;
             s_kl = s_kl + kl_s;
             s_cf = s_cf + cf_s;
+            s_ret = s_ret + ret_s;
+            s_ret2 = s_ret2 + ret2_s;
+            s_err = s_err + err_s;
+            s_err2 = s_err2 + err2_s;
             continue;
         }
 
         let s01: Tile<f32, { [B, 2] }> = cat(s_pg, s_vf, 1i32);
         let s23: Tile<f32, { [B, 2] }> = cat(s_en, s_kl, 1i32);
         let s03: Tile<f32, { [B, 4] }> = cat(s01, s23, 1i32);
-        let s4z: Tile<f32, { [B, 2] }> = cat(s_cf, zero, 1i32);
-        let s47: Tile<f32, { [B, 4] }> = cat(s4z, z2, 1i32);
+        let s45: Tile<f32, { [B, 2] }> = cat(s_cf, s_ret, 1i32);
+        let s67: Tile<f32, { [B, 2] }> = cat(s_ret2, s_err2, 1i32);
+        let s47: Tile<f32, { [B, 4] }> = cat(s45, s67, 1i32);
         let s07: Tile<f32, { [B, 8] }> = cat(s03, s47, 1i32);
-        let s015: Tile<f32, { [B, 16] }> = cat(s07, z8, 1i32);
+        let s89: Tile<f32, { [B, 2] }> = cat(s_err, zero, 1i32);
+        let s811: Tile<f32, { [B, 4] }> = cat(s89, z2, 1i32);
+        let s815: Tile<f32, { [B, 8] }> = cat(s811, z4, 1i32);
+        let s015: Tile<f32, { [B, 16] }> = cat(s07, s815, 1i32);
         stats_o.store(s015);
     }
 
@@ -1499,21 +1519,54 @@ mod k {
         it.store(i + one);
     }
 
-    /// Single-block sums of the 4 loss columns of `stats` into `out[4]`.
+    /// Single-block sums of the 16 diagnostic columns of `stats` into `out[16]`.
     #[cutile::entry()]
     pub fn loss_sums<const BS: i32, const N: i32>(
-        out: &mut Tensor<f32, { [4] }>,
+        out: &mut Tensor<f32, { [16] }>,
         stats: &Tensor<f32, { [-1, 16] }>,
     ) {
-        let part = stats.partition(shape![BS, 4]);
-        let mut acc: Tile<f32, { [4] }> = constant(0.0f32, shape![4]);
+        let part = stats.partition(shape![BS, 16]);
+        let mut acc: Tile<f32, { [16] }> = constant(0.0f32, shape![16]);
         for i in 0i32..(N / BS) {
-            let t: Tile<f32, { [BS, 4] }> = part.load([i, 0i32]);
-            let r: Tile<f32, { [4] }> = reduce_sum(t, 0i32);
+            let t: Tile<f32, { [BS, 16] }> = part.load([i, 0i32]);
+            let r: Tile<f32, { [16] }> = reduce_sum(t, 0i32);
             acc = acc + r;
             continue;
         }
         out.store(acc);
+    }
+
+    /// Accumulates per-step custom environment metrics into per-slot running (`m_cur`) and
+    /// completed-episode (`m_tot`) totals (`grid = (A / BM, 1, 1)`, `M in {1, 2, 4, 8, 16}`).
+    ///
+    /// Runs right before `Env::record_step` so completed-episode boundaries match `pst` (`[A, 8]`)
+    /// step-for-step.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn accum_metrics<const BM: i32, const M: i32>(
+        m_cur: &mut Tensor<f32, { [BM, M] }>,
+        m_tot: &mut Tensor<f32, { [BM, M] }>,
+        step_m: &Tensor<f32, { [-1, M] }>,
+        term: &Tensor<f32, { [-1, 1] }>,
+        trunc: &Tensor<f32, { [-1, 1] }>,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let c1 = shape![BM, 1];
+        let cm = shape![BM, M];
+        let zero1: Tile<f32, { [BM, 1] }> = constant(0.0f32, c1);
+        let zerom: Tile<f32, { [BM, M] }> = constant(0.0f32, cm);
+        let tm: Tile<f32, { [BM, 1] }> = term.partition(c1).load([pid.0, 0i32]);
+        let tr: Tile<f32, { [BM, 1] }> = trunc.partition(c1).load([pid.0, 0i32]);
+        let done: Tile<f32, { [BM, 1] }> = max_tile(tm, tr);
+        let is_done1: Tile<bool, { [BM, 1] }> = gt_tile(done, zero1);
+        let is_done: Tile<bool, { [BM, M] }> = is_done1.broadcast(cm);
+        let cur: Tile<f32, { [BM, M] }> = load_tile_mut(m_cur);
+        let tot: Tile<f32, { [BM, M] }> = load_tile_mut(m_tot);
+        let sm: Tile<f32, { [BM, M] }> = step_m.partition(cm).load([pid.0, 0i32]);
+        let acc: Tile<f32, { [BM, M] }> = cur + sm;
+        let tot_n: Tile<f32, { [BM, M] }> = select(is_done, tot + acc, tot);
+        let cur_n: Tile<f32, { [BM, M] }> = select(is_done, zerom, acc);
+        m_tot.store(tot_n);
+        m_cur.store(cur_n);
     }
 
     /// Device-side `f64` reduction of completed-episode totals from compact `pst: [A, 8]` (cols `4..8`).
@@ -1771,7 +1824,7 @@ mod k {
         let gm: Tile<f32, { [B, 1] }> = gamma.broadcast(c1);
         let lm: Tile<f32, { [B, 1] }> = lambda.broadcast(c1);
         let z2: Tile<f32, { [B, 2] }> = constant(0.0f32, shape![B, 2]);
-        let z8: Tile<f32, { [B, 8] }> = constant(0.0f32, shape![B, 8]);
+        let z4: Tile<f32, { [B, 4] }> = constant(0.0f32, shape![B, 4]);
 
         let mut next_v: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut next_r: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
@@ -1782,6 +1835,10 @@ mod k {
         let mut s_en: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut s_kl: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut s_cf: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_ret: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_ret2: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_err: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
+        let mut s_err2: Tile<f32, { [B, 1] }> = constant(0.0f32, c1);
         let mut gp16 = gdec_o.partition_mut(shape![1, 16, 16]);
 
         for cc in 0i32..TC {
@@ -1940,26 +1997,42 @@ mod k {
             let cf_sel: Tile<f32, { [16, 1] }> =
                 select(gt_tile(absf(ratio - one16), clipk16), one16, zero16);
             let cf3: Tile<f32, { [4, B, 1] }> = (cf_sel * invn16).reshape(shape![4, B, 1]);
+            let ret3: Tile<f32, { [4, B, 1] }> = (ret * invn16).reshape(shape![4, B, 1]);
+            let ret23: Tile<f32, { [4, B, 1] }> = (ret * ret * invn16).reshape(shape![4, B, 1]);
+            let err3: Tile<f32, { [4, B, 1] }> = (adv * invn16).reshape(shape![4, B, 1]);
+            let err23: Tile<f32, { [4, B, 1] }> = (vu * invn16).reshape(shape![4, B, 1]);
             let pg_s: Tile<f32, { [B, 1] }> = reduce_sum(pg3, 0i32);
             let vf_s: Tile<f32, { [B, 1] }> = reduce_sum(vf3, 0i32);
             let en_s: Tile<f32, { [B, 1] }> = reduce_sum(en3, 0i32);
             let kl_s: Tile<f32, { [B, 1] }> = reduce_sum(kl3, 0i32);
             let cf_s: Tile<f32, { [B, 1] }> = reduce_sum(cf3, 0i32);
+            let ret_s: Tile<f32, { [B, 1] }> = reduce_sum(ret3, 0i32);
+            let ret2_s: Tile<f32, { [B, 1] }> = reduce_sum(ret23, 0i32);
+            let err_s: Tile<f32, { [B, 1] }> = reduce_sum(err3, 0i32);
+            let err2_s: Tile<f32, { [B, 1] }> = reduce_sum(err23, 0i32);
             s_pg = s_pg + pg_s;
             s_vf = s_vf + vf_s;
             s_en = s_en + en_s;
             s_kl = s_kl + kl_s;
             s_cf = s_cf + cf_s;
+            s_ret = s_ret + ret_s;
+            s_ret2 = s_ret2 + ret2_s;
+            s_err = s_err + err_s;
+            s_err2 = s_err2 + err2_s;
             continue;
         }
 
         let s01: Tile<f32, { [B, 2] }> = cat(s_pg, s_vf, 1i32);
         let s23: Tile<f32, { [B, 2] }> = cat(s_en, s_kl, 1i32);
         let s03: Tile<f32, { [B, 4] }> = cat(s01, s23, 1i32);
-        let s4z: Tile<f32, { [B, 2] }> = cat(s_cf, zero, 1i32);
-        let s47: Tile<f32, { [B, 4] }> = cat(s4z, z2, 1i32);
+        let s45: Tile<f32, { [B, 2] }> = cat(s_cf, s_ret, 1i32);
+        let s67: Tile<f32, { [B, 2] }> = cat(s_ret2, s_err2, 1i32);
+        let s47: Tile<f32, { [B, 4] }> = cat(s45, s67, 1i32);
         let s07: Tile<f32, { [B, 8] }> = cat(s03, s47, 1i32);
-        let s015: Tile<f32, { [B, 16] }> = cat(s07, z8, 1i32);
+        let s89: Tile<f32, { [B, 2] }> = cat(s_err, zero, 1i32);
+        let s811: Tile<f32, { [B, 4] }> = cat(s89, z2, 1i32);
+        let s815: Tile<f32, { [B, 8] }> = cat(s811, z4, 1i32);
+        let s015: Tile<f32, { [B, 16] }> = cat(s07, s815, 1i32);
         stats_o.store(s015);
     }
 

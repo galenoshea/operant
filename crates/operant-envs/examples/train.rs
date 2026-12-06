@@ -54,7 +54,7 @@ const CYAN: Color = Color::Rgb(80, 200, 255);
 const GREEN: Color = Color::Rgb(90, 220, 150);
 
 /// Snapshot sent from the training thread to the UI.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Snap {
     iter: u64,
     steps: u64,
@@ -131,6 +131,7 @@ fn train(
                 || it == total_iters
             {
                 let stats = ppo.read_stats().map_err(|e| e.to_string())?;
+                let ep = stats.episodes;
                 let sps = (steps - last_steps) as f64 / now.duration_since(last_t).as_secs_f64();
                 let snap = Snap {
                     iter: it,
@@ -143,7 +144,7 @@ fn train(
                     break 'run TrainingEnd::Stopped;
                 }
                 if stop_at_goal {
-                    goal_streak = if stats.episodes.is_some_and(|ep| ep.mean_len >= SOLVED_SCORE) {
+                    goal_streak = if ep.is_some_and(|e| e.mean_len >= SOLVED_SCORE) {
                         goal_streak + 1
                     } else {
                         0
@@ -320,7 +321,7 @@ fn draw(f: &mut Frame<'_>, app: &App, cfg: &PpoConfig) {
         return;
     }
 
-    let Some(s) = app.last else {
+    let Some(s) = &app.last else {
         let msg = match (app.end.is_some(), app.setup_s) {
             (true, _) => "Training ended before the first metrics update.".into(),
             (false, None) => "Compiling CUDA kernels and capturing the training graph...".into(),
@@ -713,6 +714,7 @@ mod tests {
             sps: 1_000_000.0,
             stats: PpoStats {
                 episodes: Some(operant::ppo::EpisodeStats {
+                    count: 10,
                     mean_len: 12.0,
                     mean_return: 11.0,
                 }),
