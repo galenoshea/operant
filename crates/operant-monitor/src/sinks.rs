@@ -11,8 +11,8 @@ use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use crate::Result;
-use crate::metrics::PpoStats;
+use operant::Result;
+use operant::metrics::PpoStats;
 
 /// Pluggable sink receiving training snapshots from `Ppo::read_stats()`.
 pub trait RunSink {

@@ -26,7 +26,8 @@ use cutile::prelude::*;
 
 use crate::env::{Env, ROW, StepIo};
 use crate::kernels::{
-    accum_metrics, ep_totals_f64, loss_sums, lr_sched, ppo_seq, ppo_seq_cat, sample_categorical,
+    accum_metrics, copy_rows_from, copy_rows_into, ep_totals_f64, loss_sums, lr_sched, ppo_seq,
+    ppo_seq_cat, sample_categorical,
 };
 pub use crate::metrics::{
     EpisodeStats, MetricAgg, MetricSpec, MetricValue, PpoStats, SlotTag, TagAxisStats,
@@ -77,9 +78,16 @@ pub enum Execution {
 /// PufferLib's CartPole defaults (`config/cartpole.ini`, 5.0) unless noted.
 #[derive(Clone, Copy, Debug)]
 pub struct PpoConfig {
-    /// Total parallel agents (multiple of `minibatch_size / horizon` and `32`).
+    /// Total parallel agents (multiple of `num_policies * (minibatch_size / horizon)` and `num_policies * 32`).
     pub agents: usize,
-    /// Rows per minibatch (`agents_in_minibatch * horizon`).
+    /// Number of independent policies partitioning `agents` into equal contiguous groups (`>= 1`, default `1`).
+    ///
+    /// When `num_policies == 1`, all `agents` share one policy. When `num_policies == K > 1`,
+    /// `agents` is split into `K` equal contiguous slices of `agents / K` slots, each with its own
+    /// independent policy weights, recurrent state, optimizer state, and init seed (`seed + p`),
+    /// interacting simultaneously inside one batched [`Env`] and CUDA graph.
+    pub num_policies: usize,
+    /// Rows per minibatch per policy (`agents_in_minibatch * horizon`).
     pub minibatch_size: usize,
     /// Rollout horizon `T` (`16`, `32`, or `64`; default `32`).
     pub horizon: usize,
@@ -119,6 +127,7 @@ impl Default for PpoConfig {
     fn default() -> Self {
         Self {
             agents: 4096,
+            num_policies: 1,
             minibatch_size: 16384,
             horizon: 32,
             update_epochs: 1,
@@ -150,9 +159,21 @@ impl PpoConfig {
         }
     }
 
+    /// Agents per independent policy (`agents / num_policies`).
+    #[must_use]
+    pub const fn agents_per_policy(&self) -> usize {
+        match self.agents.checked_div(self.num_policies) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
     /// Checks the exact-tiling requirements before anything is allocated or compiled.
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::Config(m));
+        if self.num_policies == 0 {
+            return bad("num_policies must be >= 1".into());
+        }
         if !matches!(self.horizon, 16 | 32 | 64) {
             return bad(format!(
                 "horizon must be 16, 32, or 64, got {}",
@@ -173,13 +194,16 @@ impl PpoConfig {
                 BM_VAL * CH
             ));
         }
-        if self.agents == 0
-            || !self.agents.is_multiple_of(mb)
-            || !self.agents.is_multiple_of(AGENT_ALIGN)
-        {
+        if self.agents == 0 || !self.agents.is_multiple_of(self.num_policies) {
             return bad(format!(
-                "agents ({}) must be a multiple of {mb} and {AGENT_ALIGN}",
-                self.agents
+                "agents ({}) must be a non-zero multiple of num_policies ({})",
+                self.agents, self.num_policies
+            ));
+        }
+        let a_p = self.agents_per_policy();
+        if a_p == 0 || !a_p.is_multiple_of(mb) || !a_p.is_multiple_of(AGENT_ALIGN) {
+            return bad(format!(
+                "agents per policy ({a_p}) must be a multiple of {mb} and {AGENT_ALIGN}"
             ));
         }
         if !mb.is_power_of_two() && mb > 4096 {
@@ -212,6 +236,8 @@ type DevResult = core::result::Result<(), DeviceError>;
 /// Capture-time constants shared by rollout and learner graphs.
 struct Hyper {
     cfg: PpoConfig,
+    num_policies: usize,
+    agents_per_policy: usize,
     num_mb: usize,
     /// Block-time-major groups (`B_BLK` agents each) per minibatch.
     nb: usize,
@@ -229,7 +255,7 @@ struct Hyper {
     inv_nt: f32,
 }
 
-/// One rollout's outputs in block-time-major layout (`[A/4, TB, F]`).
+/// One rollout's outputs in block-time-major layout (`[A_p/4, TB, F]`) for a single policy.
 struct Slot<A: Elem> {
     obs: GpuTensor<A>,
     aux: GpuTensor<f32>,
@@ -239,7 +265,7 @@ struct Slot<A: Elem> {
 
 impl<A: Elem> Slot<A> {
     fn new(stream: &Arc<CudaStream>, hp: &Hyper, alloc_mask: bool) -> Result<Self> {
-        let groups = hp.cfg.agents / B_BLK;
+        let groups = hp.agents_per_policy / B_BLK;
         let mask_shape = if alloc_mask {
             [groups, hp.tb, ROW]
         } else {
@@ -255,28 +281,134 @@ impl<A: Elem> Slot<A> {
     }
 }
 
-/// Shared learner buffers (loss I/O + LR schedule), independent of policy architecture.
+/// Dedicated per-policy staging buffers (`[A_p, F]`) used only when `num_policies > 1` so every
+/// device tensor retains unique storage for cuTile mutable partitioning.
+struct PolicyIoScratch {
+    obs: GpuTensor<f32>,
+    act: GpuTensor<f32>,
+    rew: GpuTensor<f32>,
+    term: GpuTensor<f32>,
+    trunc: GpuTensor<f32>,
+    mask: GpuTensor<f32>,
+}
+
+impl PolicyIoScratch {
+    fn new(stream: &Arc<CudaStream>, hp: &Hyper) -> Result<Self> {
+        let a_p = hp.agents_per_policy;
+        Ok(Self {
+            obs: zeros(stream, &[a_p, hp.obs_stride])?,
+            act: zeros(stream, &[a_p, 1])?,
+            rew: zeros(stream, &[a_p, 1])?,
+            term: zeros(stream, &[a_p, 1])?,
+            trunc: zeros(stream, &[a_p, 1])?,
+            mask: tensor_from_host(stream, &vec![1.0; a_p * ROW], &[a_p, ROW])?,
+        })
+    }
+}
+
+/// Shared learner buffers (loss I/O + LR schedule), reused sequentially across policies.
 struct LearnerScratch<A: Elem> {
     dec: GpuTensor<f32>,
     gdec: GpuTensor<A>,
     step_dec: GpuTensor<f32>,
     lr_t: GpuTensor<f32>,
     it_t: GpuTensor<f32>,
+    policy_io: Option<PolicyIoScratch>,
 }
 
 impl<A: Elem> LearnerScratch<A> {
     fn new(stream: &Arc<CudaStream>, hp: &Hyper) -> Result<Self> {
+        let policy_io = if hp.num_policies > 1 {
+            Some(PolicyIoScratch::new(stream, hp)?)
+        } else {
+            None
+        };
         Ok(Self {
             dec: zeros(stream, &[hp.nb, hp.tb, ROW])?,
             gdec: zeros(stream, &[hp.nb, hp.tb, ROW])?,
-            step_dec: zeros(stream, &[hp.cfg.agents, ROW])?,
+            step_dec: zeros(stream, &[hp.agents_per_policy, ROW])?,
             lr_t: zeros(stream, &[1])?,
             it_t: zeros(stream, &[1])?,
+            policy_io,
         })
     }
 }
 
-/// Records one `T`-step rollout: per step, policy inference + action sampling + optional metric accumulation + env step.
+/// Helper: runs one policy's rollout inference + categorical sampling step on its `[A_p, ...]` buffers.
+#[allow(clippy::too_many_arguments)]
+fn record_policy_step<A: Elem, S: PolicyState<A>>(
+    s: &Scope,
+    hp: &Hyper,
+    t: i32,
+    policy: &mut S,
+    slot: &mut Slot<A>,
+    step_dec: &mut GpuTensor<f32>,
+    act: &mut GpuTensor<f32>,
+    pst: &mut GpuTensor<f32>,
+    obs: &GpuTensor<f32>,
+    rew: &GpuTensor<f32>,
+    term: &GpuTensor<f32>,
+    trunc: &GpuTensor<f32>,
+    mask: &GpuTensor<f32>,
+) -> DevResult {
+    let bg = RBM / B_BLK;
+    let fused = policy.record_fused_rollout_step(
+        s,
+        FusedRolloutCtx {
+            t,
+            slot_obs: &mut slot.obs,
+            slot_aux: &mut slot.aux,
+            slot_term: &mut slot.term,
+            act,
+            pst,
+            obs,
+            rew,
+            term,
+            trunc,
+            mask,
+        },
+    );
+    match fused {
+        Some(res) => res,
+        None => {
+            policy.record_infer(s, obs, term, step_dec)?;
+            let save_mask = if hp.use_cat { "true" } else { "false" };
+            let mut generics = ge(
+                A::TILE_NAME,
+                &[RBM, bg, B_BLK, hp.tb, hp.obs_stride, hp.n_actions],
+            );
+            generics.push(save_mask.into());
+            // SAFETY: `agents_per_policy % RBM == 0`, `step_dec` is `[A_p, 16]`,
+            // `slot` buffers match `[A_p/4, TB, F]`, and when `SAVE_MASK = false` the mask store
+            // branch is eliminated at compile time.
+            unsafe {
+                s.record(
+                    sample_categorical(
+                        (&mut slot.obs).partition([bg, hp.tb, hp.obs_stride]),
+                        (&mut slot.aux).partition([bg, hp.tb, 8]),
+                        (&mut slot.term).partition([bg, hp.tb, 1]),
+                        (&mut slot.mask).partition([bg, hp.tb, ROW]),
+                        act.partition([RBM, 1]),
+                        pst.partition([RBM, 8]),
+                        &*step_dec,
+                        obs,
+                        rew,
+                        term,
+                        trunc,
+                        mask,
+                        t,
+                    )
+                    .generics(generics),
+                )?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Records one `T`-step rollout across all `K` independent policies: per step, every policy runs
+/// inference + sampling on its contiguous slice, optional metric accumulation runs, then `Env::record_step`
+/// advances all `A` agents together.
 #[allow(clippy::too_many_arguments)]
 fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
     s: &Scope,
@@ -284,65 +416,91 @@ fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
     slot_idx: usize,
     env: &mut E,
     io: &mut StepTensors,
-    pst: &mut GpuTensor<f32>,
+    pst_list: &mut [GpuTensor<f32>],
     metric_accum: &mut Option<MetricAccum>,
-    step_dec: &mut GpuTensor<f32>,
-    slot: &mut Slot<A>,
-    policy: &mut S,
+    scratch: &mut LearnerScratch<A>,
+    slots: &mut [Slot<A>],
+    policies: &mut [S],
 ) -> DevResult {
-    policy.record_save_rollout_state(s, slot_idx)?;
-    let bg = RBM / B_BLK;
+    for policy in policies.iter_mut() {
+        policy.record_save_rollout_state(s, slot_idx)?;
+    }
     let a = hp.cfg.agents;
+    let blocks_per_policy = (hp.agents_per_policy / RBM) as i32;
     for t in 0..hp.cfg.horizon as i32 {
-        let fused = policy.record_fused_rollout_step(
-            s,
-            FusedRolloutCtx {
-                t,
-                slot_obs: &mut slot.obs,
-                slot_aux: &mut slot.aux,
-                slot_term: &mut slot.term,
-                act: &mut io.act,
-                pst,
-                obs: &io.obs,
-                rew: &io.rew,
-                term: &io.term,
-                trunc: &io.trunc,
-                mask: &io.mask,
-            },
-        );
-        match fused {
-            Some(res) => res?,
-            None => {
-                policy.record_infer(s, &io.obs, &io.term, step_dec)?;
-                let save_mask = if hp.use_cat { "true" } else { "false" };
-                let mut generics = ge(
-                    A::TILE_NAME,
-                    &[RBM, bg, B_BLK, hp.tb, hp.obs_stride, hp.n_actions],
-                );
-                generics.push(save_mask.into());
-                // SAFETY: `agents % RBM == 0`, `step_dec` is `[A, 16]`, `slot` buffers match `[A/4, TB, F]`,
-                // and when `SAVE_MASK = false` the mask store branch is eliminated at compile time.
+        if let Some(p_io) = scratch.policy_io.as_mut() {
+            for p in 0..hp.num_policies {
+                let b0 = (p as i32) * blocks_per_policy;
+                let b1 = b0 + blocks_per_policy;
+                // SAFETY: `agents_per_policy % RBM == 0` and `[b0, b1)` stays within `0..(a / RBM)`.
                 unsafe {
                     s.record(
-                        sample_categorical(
-                            (&mut slot.obs).partition([bg, hp.tb, hp.obs_stride]),
-                            (&mut slot.aux).partition([bg, hp.tb, 8]),
-                            (&mut slot.term).partition([bg, hp.tb, 1]),
-                            (&mut slot.mask).partition([bg, hp.tb, ROW]),
-                            (&mut io.act).partition([RBM, 1]),
-                            pst.partition([RBM, 8]),
-                            &*step_dec,
+                        copy_rows_from(
+                            (&mut p_io.obs).partition([RBM, hp.obs_stride]),
                             &io.obs,
-                            &io.rew,
-                            &io.term,
-                            &io.trunc,
-                            &io.mask,
-                            t,
+                            b0,
                         )
-                        .generics(generics),
+                        .generics(g(&[RBM, hp.obs_stride])),
+                    )?;
+                    s.record(
+                        copy_rows_from((&mut p_io.rew).partition([RBM, 1]), &io.rew, b0)
+                            .generics(g(&[RBM, 1])),
+                    )?;
+                    s.record(
+                        copy_rows_from((&mut p_io.term).partition([RBM, 1]), &io.term, b0)
+                            .generics(g(&[RBM, 1])),
+                    )?;
+                    s.record(
+                        copy_rows_from((&mut p_io.trunc).partition([RBM, 1]), &io.trunc, b0)
+                            .generics(g(&[RBM, 1])),
+                    )?;
+                    if hp.uses_action_mask {
+                        s.record(
+                            copy_rows_from((&mut p_io.mask).partition([RBM, ROW]), &io.mask, b0)
+                                .generics(g(&[RBM, ROW])),
+                        )?;
+                    }
+                }
+                record_policy_step(
+                    s,
+                    hp,
+                    t,
+                    &mut policies[p],
+                    &mut slots[p],
+                    &mut scratch.step_dec,
+                    &mut p_io.act,
+                    &mut pst_list[p],
+                    &p_io.obs,
+                    &p_io.rew,
+                    &p_io.term,
+                    &p_io.trunc,
+                    &p_io.mask,
+                )?;
+                // SAFETY: `a % RBM == 0`, `p_io.act` has `blocks_per_policy * RBM` rows,
+                // and `[b0, b1)` matches policy `p`'s exact range inside `io.act`.
+                unsafe {
+                    s.record(
+                        copy_rows_into((&mut io.act).partition([RBM, 1]), &p_io.act, b0, b1)
+                            .generics(g(&[RBM, 1])),
                     )?;
                 }
             }
+        } else {
+            record_policy_step(
+                s,
+                hp,
+                t,
+                &mut policies[0],
+                &mut slots[0],
+                &mut scratch.step_dec,
+                &mut io.act,
+                &mut pst_list[0],
+                &io.obs,
+                &io.rew,
+                &io.term,
+                &io.trunc,
+                &io.mask,
+            )?;
         }
         if let (Some(ma), Some(step_m)) = (metric_accum.as_mut(), io.metrics.as_ref()) {
             // SAFETY: `agents % RBM == 0`, `m_cur`/`m_tot`/`step_m` have shape `[agents, ma.stride]`,
@@ -367,15 +525,16 @@ fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
     Ok(())
 }
 
-/// Records `update_epochs` passes over `slot`: LR schedule tick, then every minibatch.
+/// Records `update_epochs` passes over `slots[0..K]`: one LR schedule tick, then every policy's minibatches.
+#[allow(clippy::too_many_arguments)]
 fn record_learner<A: Elem, S: PolicyState<A>>(
     s: &Scope,
     hp: &Hyper,
     slot_idx: usize,
-    slot: &Slot<A>,
+    slots: &[Slot<A>],
     scratch: &mut LearnerScratch<A>,
-    policy: &mut S,
-    stats: &mut GpuTensor<f32>,
+    policies: &mut [S],
+    stats_slices: &mut [GpuTensor<f32>],
 ) -> DevResult {
     let c = &hp.cfg;
     s.record(lr_sched(
@@ -385,73 +544,78 @@ fn record_learner<A: Elem, S: PolicyState<A>>(
         c.lr * c.min_lr_ratio,
         hp.total_epochs,
     ))?;
-    for _ in 0..c.update_epochs {
-        for mi in 0..hp.num_mb {
-            let a0b = (mi * hp.nb) as i32;
-            policy.record_forward(
-                s,
-                ForwardCtx {
-                    slot_idx,
-                    a0b,
-                    slot_obs: &slot.obs,
-                    slot_term: &slot.term,
-                    dec_out: &mut scratch.dec,
-                },
-            )?;
-            // SAFETY: all rollout/minibatch tensors match validated tiling contracts (`NB`, `TB`, `TC`).
-            unsafe {
-                if hp.use_cat {
-                    s.record(
-                        ppo_seq_cat(
-                            (&mut scratch.gdec).partition([1, hp.tb, ROW]),
-                            stats.partition([B_BLK, ROW]),
-                            &scratch.dec,
-                            &slot.aux,
-                            &slot.mask,
-                            a0b,
-                            c.gamma,
-                            c.gae_lambda,
-                            c.clip,
-                            c.vf_clip,
-                            c.vf_coef,
-                            c.ent_coef,
-                            hp.inv_nt,
-                        )
-                        .generics(ge(
-                            A::TILE_NAME,
-                            &[B_BLK, c.horizon, hp.tb, hp.tc, hp.n_actions],
-                        )),
-                    )?;
-                } else {
-                    s.record(
-                        ppo_seq(
-                            (&mut scratch.gdec).partition([1, hp.tb, ROW]),
-                            stats.partition([B_BLK, ROW]),
-                            &scratch.dec,
-                            &slot.aux,
-                            a0b,
-                            c.gamma,
-                            c.gae_lambda,
-                            c.clip,
-                            c.vf_clip,
-                            c.vf_coef,
-                            c.ent_coef,
-                            hp.inv_nt,
-                        )
-                        .generics(ge(A::TILE_NAME, &[B_BLK, c.horizon, hp.tb, hp.tc])),
-                    )?;
+    for p in 0..hp.num_policies {
+        let slot = &slots[p];
+        let policy = &mut policies[p];
+        let stats = &mut stats_slices[p];
+        for _ in 0..c.update_epochs {
+            for mi in 0..hp.num_mb {
+                let a0b = (mi * hp.nb) as i32;
+                policy.record_forward(
+                    s,
+                    ForwardCtx {
+                        slot_idx,
+                        a0b,
+                        slot_obs: &slot.obs,
+                        slot_term: &slot.term,
+                        dec_out: &mut scratch.dec,
+                    },
+                )?;
+                // SAFETY: all rollout/minibatch tensors match validated tiling contracts (`NB`, `TB`, `TC`).
+                unsafe {
+                    if hp.use_cat {
+                        s.record(
+                            ppo_seq_cat(
+                                (&mut scratch.gdec).partition([1, hp.tb, ROW]),
+                                stats.partition([B_BLK, ROW]),
+                                &scratch.dec,
+                                &slot.aux,
+                                &slot.mask,
+                                a0b,
+                                c.gamma,
+                                c.gae_lambda,
+                                c.clip,
+                                c.vf_clip,
+                                c.vf_coef,
+                                c.ent_coef,
+                                hp.inv_nt,
+                            )
+                            .generics(ge(
+                                A::TILE_NAME,
+                                &[B_BLK, c.horizon, hp.tb, hp.tc, hp.n_actions],
+                            )),
+                        )?;
+                    } else {
+                        s.record(
+                            ppo_seq(
+                                (&mut scratch.gdec).partition([1, hp.tb, ROW]),
+                                stats.partition([B_BLK, ROW]),
+                                &scratch.dec,
+                                &slot.aux,
+                                a0b,
+                                c.gamma,
+                                c.gae_lambda,
+                                c.clip,
+                                c.vf_clip,
+                                c.vf_coef,
+                                c.ent_coef,
+                                hp.inv_nt,
+                            )
+                            .generics(ge(A::TILE_NAME, &[B_BLK, c.horizon, hp.tb, hp.tc])),
+                        )?;
+                    }
                 }
+                policy.record_backward_and_step(
+                    s,
+                    BackwardCtx {
+                        a0b,
+                        slot_obs: &slot.obs,
+                        slot_term: &slot.term,
+                        gdec: &scratch.gdec,
+                        lr: &scratch.lr_t,
+                    },
+                )?;
             }
-            policy.record_backward_and_step(
-                s,
-                BackwardCtx {
-                    a0b,
-                    slot_obs: &slot.obs,
-                    slot_term: &slot.term,
-                    gdec: &scratch.gdec,
-                    lr: &scratch.lr_t,
-                },
-            )?;
         }
     }
     Ok(())
@@ -459,39 +623,60 @@ fn record_learner<A: Elem, S: PolicyState<A>>(
 
 /// Device buffers the captured graphs point into. Owned by `Ppo` and never touched from the host except for reads.
 struct Bufs<A: Elem, S: PolicyState<A>> {
-    policy: S,
-    slots: Vec<Slot<A>>,
+    policies: Vec<S>,
+    /// `slots[slot_idx][policy_idx]`: 1 slot for `Sync`, 2 slots for `Async`.
+    slots: Vec<Vec<Slot<A>>>,
     _scratch: LearnerScratch<A>,
 }
 
 trait Retained: Any {
     fn export_weights(&self, stream: &Arc<CudaStream>) -> Result<PolicyWeights>;
+    fn export_weights_at(&self, index: usize, stream: &Arc<CudaStream>) -> Result<PolicyWeights>;
+    fn export_weights_all(&self, stream: &Arc<CudaStream>) -> Result<Vec<PolicyWeights>>;
     fn debug_rollout(&self, stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 4]>;
 }
 
 impl<A: Elem, S: PolicyState<A>> Retained for Bufs<A, S> {
     fn export_weights(&self, stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
-        self.policy.export_weights(stream)
+        self.export_weights_at(0, stream)
+    }
+
+    fn export_weights_at(&self, index: usize, stream: &Arc<CudaStream>) -> Result<PolicyWeights> {
+        let policy = self.policies.get(index).ok_or_else(|| {
+            Error::Config(format!(
+                "policy index {index} out of bounds (num_policies = {})",
+                self.policies.len()
+            ))
+        })?;
+        policy.export_weights(stream)
+    }
+
+    fn export_weights_all(&self, stream: &Arc<CudaStream>) -> Result<Vec<PolicyWeights>> {
+        self.policies
+            .iter()
+            .map(|p| p.export_weights(stream))
+            .collect()
     }
 
     fn debug_rollout(&self, stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 4]> {
-        let obs_any: &dyn Any = &self.slots[0].obs;
+        let slot0 = &self.slots[0][0];
+        let obs_any: &dyn Any = &slot0.obs;
         let Some(obs_f32) = obs_any.downcast_ref::<GpuTensor<f32>>() else {
             return Err(Error::Config(
                 "debug_rollout requires Precision::Fp32".into(),
             ));
         };
-        let [st1, st2] = self.policy.debug_slot0_states(stream)?;
+        let [st1, st2] = self.policies[0].debug_slot0_states(stream)?;
         Ok([
             tensor_to_host(obs_f32, stream)?,
-            tensor_to_host(&self.slots[0].aux, stream)?,
+            tensor_to_host(&slot0.aux, stream)?,
             st1,
             st2,
         ])
     }
 }
 
-/// Allocates the policy and rollout buffers for activation type `A` and captures the training graph(s).
+/// Allocates all `K` independent policies and rollout buffers for activation type `A` and captures the training graph(s).
 #[allow(clippy::too_many_arguments)]
 fn capture<E: Env, M: Policy, A: Elem>(
     stream: &Arc<CudaStream>,
@@ -499,32 +684,42 @@ fn capture<E: Env, M: Policy, A: Elem>(
     env: &mut E,
     policy_spec: &M,
     io: &mut StepTensors,
-    pst: &mut GpuTensor<f32>,
+    pst_list: &mut [GpuTensor<f32>],
     metric_accum: &mut Option<MetricAccum>,
-    stats: &mut GpuTensor<f32>,
+    stats_list: &mut [GpuTensor<f32>],
 ) -> Result<(ExecMode, Box<dyn Retained>)> {
     let async_rollout = hp.cfg.execution == Execution::Async;
-    let build_spec = PolicyBuildSpec {
-        agents: hp.cfg.agents,
-        horizon: hp.cfg.horizon,
-        nb: hp.nb,
-        ch: hp.ch,
-        obs_dim: hp.obs_dim,
-        obs_stride: hp.obs_stride,
-        n_actions: hp.n_actions,
-        uses_action_mask: hp.uses_action_mask,
-        num_slots: if async_rollout { 2 } else { 1 },
-        async_rollout,
-        seed: hp.cfg.seed,
-        max_grad_norm: hp.cfg.max_grad_norm,
-        momentum: hp.cfg.momentum,
-    };
-    let mut policy = policy_spec.build::<A>(stream, build_spec)?;
+    let mut policies = Vec::with_capacity(hp.num_policies);
+    for p in 0..hp.num_policies {
+        let build_spec = PolicyBuildSpec {
+            policy_index: p,
+            agents: hp.agents_per_policy,
+            horizon: hp.cfg.horizon,
+            nb: hp.nb,
+            ch: hp.ch,
+            obs_dim: hp.obs_dim,
+            obs_stride: hp.obs_stride,
+            n_actions: hp.n_actions,
+            uses_action_mask: hp.uses_action_mask,
+            num_slots: if async_rollout { 2 } else { 1 },
+            async_rollout,
+            seed: hp.cfg.seed.wrapping_add((p as u64).wrapping_mul(1_000_003)),
+            max_grad_norm: hp.cfg.max_grad_norm,
+            momentum: hp.cfg.momentum,
+        };
+        policies.push(policy_spec.build::<A>(stream, build_spec)?);
+    }
     let mut scratch = LearnerScratch::<A>::new(stream, hp)?;
-    let alloc_slot_mask = hp.use_cat || !policy.uses_fused_rollout();
+    let alloc_slot_mask = hp.use_cat || policies.iter().any(|p| !p.uses_fused_rollout());
+
+    let alloc_slots = |stream: &Arc<CudaStream>| -> Result<Vec<Slot<A>>> {
+        (0..hp.num_policies)
+            .map(|_| Slot::<A>::new(stream, hp, alloc_slot_mask))
+            .collect()
+    };
 
     if !async_rollout {
-        let mut slot = Slot::<A>::new(stream, hp, alloc_slot_mask)?;
+        let mut slot0 = alloc_slots(stream)?;
         let graph = CudaGraph::scope(stream, |s| {
             record_rollout(
                 s,
@@ -532,37 +727,39 @@ fn capture<E: Env, M: Policy, A: Elem>(
                 0,
                 env,
                 io,
-                pst,
+                pst_list,
                 metric_accum,
-                &mut scratch.step_dec,
-                &mut slot,
-                &mut policy,
+                &mut scratch,
+                &mut slot0,
+                &mut policies,
             )?;
-            record_learner(s, hp, 0, &slot, &mut scratch, &mut policy, stats)
+            record_learner(s, hp, 0, &slot0, &mut scratch, &mut policies, stats_list)
         })
         .map_err(map_cuda_err)?;
         let bufs = Bufs {
-            policy,
-            slots: vec![slot],
+            policies,
+            slots: vec![slot0],
             _scratch: scratch,
         };
         return Ok((ExecMode::Sync { graph }, Box::new(bufs)));
     }
 
-    // Async: rollout reads its own weight snapshot, refreshed from the learner once per iteration.
+    // Async: rollout reads each policy's weight snapshot, refreshed from the learner once per iteration.
     let ctx = stream.context();
     let rollout_stream = ctx.new_stream().map_err(map_cuda_err)?;
     let ev_w = ctx.new_event_with_flags(None).map_err(map_cuda_err)?;
     let ev_r = ctx.new_event_with_flags(None).map_err(map_cuda_err)?;
-    let mut slots = [
-        Slot::<A>::new(stream, hp, alloc_slot_mask)?,
-        Slot::<A>::new(stream, hp, alloc_slot_mask)?,
-    ];
+    let mut slots = [alloc_slots(stream)?, alloc_slots(stream)?];
 
-    let sync_weights_graph = CudaGraph::scope(stream, |s| policy.record_sync_rollout_weights(s))
-        .map_err(map_cuda_err)?;
+    let sync_weights_graph = CudaGraph::scope(stream, |s| {
+        for policy in &mut policies {
+            policy.record_sync_rollout_weights(s)?;
+        }
+        Ok(())
+    })
+    .map_err(map_cuda_err)?;
     let [s0, s1] = &mut slots;
-    let mut roll = |slot_idx: usize, slot: &mut Slot<A>| {
+    let mut roll = |slot_idx: usize, slot_vec: &mut [Slot<A>]| {
         CudaGraph::scope(&rollout_stream, |s| {
             record_rollout(
                 s,
@@ -570,19 +767,27 @@ fn capture<E: Env, M: Policy, A: Elem>(
                 slot_idx,
                 env,
                 io,
-                pst,
+                pst_list,
                 metric_accum,
-                &mut scratch.step_dec,
-                slot,
-                &mut policy,
+                &mut scratch,
+                slot_vec,
+                &mut policies,
             )
         })
         .map_err(map_cuda_err)
     };
     let rollout_graphs = [roll(0, s0)?, roll(1, s1)?];
-    let mut learn = |slot_idx: usize, slot: &Slot<A>| {
+    let mut learn = |slot_idx: usize, slot_vec: &[Slot<A>]| {
         CudaGraph::scope(stream, |s| {
-            record_learner(s, hp, slot_idx, slot, &mut scratch, &mut policy, stats)
+            record_learner(
+                s,
+                hp,
+                slot_idx,
+                slot_vec,
+                &mut scratch,
+                &mut policies,
+                stats_list,
+            )
         })
         .map_err(map_cuda_err)
     };
@@ -599,7 +804,7 @@ fn capture<E: Env, M: Policy, A: Elem>(
         .map_err(map_cuda_err)?;
 
     let bufs = Bufs {
-        policy,
+        policies,
         slots: slots.into(),
         _scratch: scratch,
     };
@@ -683,10 +888,10 @@ pub struct Ppo<E: Env, M: Policy = MinGru> {
     stream: Arc<CudaStream>,
     _env: E,
     io: StepTensors,
-    pst: GpuTensor<f32>,
+    pst_list: Vec<GpuTensor<f32>>,
     metric_accum: Option<MetricAccum>,
-    _stats: GpuTensor<f32>,
-    loss_m: GpuTensor<f32>,
+    _stats_list: Vec<GpuTensor<f32>>,
+    loss_m_list: Vec<GpuTensor<f32>>,
     ep_m: GpuTensor<f64>,
     stats_graph: CudaGraph<()>,
     bufs: Box<dyn Retained>,
@@ -773,12 +978,19 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                 return bad(format!("duplicate env metric name '{}'", spec.name));
             }
         }
-        let slot_tags = env.slot_tags();
+        let mut slot_tags = env.slot_tags();
         for (i, tag) in slot_tags.iter().enumerate() {
             tag.validate(a)?;
             if slot_tags[..i].iter().any(|prev| prev.axis == tag.axis) {
                 return bad(format!("duplicate SlotTag axis '{}'", tag.axis));
             }
+        }
+        let num_policies = cfg.num_policies;
+        let agents_per_policy = cfg.agents_per_policy();
+        if num_policies > 1 && slot_tags.is_empty() {
+            let labels = (0..num_policies).map(|p| format!("policy_{p}"));
+            let slot_ids = (0..a).map(|s| (s / agents_per_policy) as u16).collect();
+            slot_tags.push(SlotTag::new("policy", labels, slot_ids));
         }
         let action_names: Vec<String> = env
             .action_names()
@@ -797,7 +1009,9 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         let total_epochs = (cfg.total_timesteps as f32 / (a * t) as f32).max(1.0);
         let hp = Hyper {
             cfg,
-            num_mb: a / mb,
+            num_policies,
+            agents_per_policy,
+            num_mb: agents_per_policy / mb,
             nb,
             ch: if nb.is_multiple_of(128) { 128 } else { 64 },
             tb: t * B_BLK,
@@ -839,16 +1053,28 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         };
         env.reset(stream, &mut io.reset_io())?;
         io.io().validate(a, obs_stride).map_err(map_cuda_err)?;
-        let (mut pst, mut stats) = (zeros(stream, &[a, 8])?, zeros(stream, &[mb, ROW])?);
-        let (mut loss_m, mut ep_m) = (zeros(stream, &[ROW])?, zeros(stream, &[4])?);
+        let mut pst_list: Vec<GpuTensor<f32>> = (0..num_policies)
+            .map(|_| zeros(stream, &[agents_per_policy, 8]))
+            .collect::<Result<_>>()?;
+        let mut stats_list: Vec<GpuTensor<f32>> = (0..num_policies)
+            .map(|_| zeros(stream, &[mb, ROW]))
+            .collect::<Result<_>>()?;
+        let mut loss_m_list: Vec<GpuTensor<f32>> = (0..num_policies)
+            .map(|_| zeros(stream, &[ROW]))
+            .collect::<Result<_>>()?;
+        let mut ep_m = zeros(stream, &[4])?;
 
         let bs_mb = 1usize << mb.trailing_zeros().min(12);
-        let bs_a = 1usize << a.trailing_zeros().min(12);
+        let bs_a = 1usize << agents_per_policy.trailing_zeros().min(12);
         let stats_graph = CudaGraph::scope(stream, |s| {
-            s.record(loss_sums((&mut loss_m).partition([ROW]), &stats).generics(g(&[bs_mb, mb])))?;
-            // SAFETY: `a` is a multiple of `bs_a` and `pst` has shape `[a, 8]`.
-            let ep_op = unsafe { ep_totals_f64((&mut ep_m).partition([4]), &pst) };
-            s.record(ep_op.generics(g(&[bs_a, a])))?;
+            for (loss_m, stats) in loss_m_list.iter_mut().zip(&stats_list) {
+                s.record(loss_sums(loss_m.partition([ROW]), stats).generics(g(&[bs_mb, mb])))?;
+            }
+            if num_policies == 1 {
+                // SAFETY: `agents_per_policy` is a multiple of `bs_a` and `pst_list[0]` has shape `[a, 8]`.
+                let ep_op = unsafe { ep_totals_f64((&mut ep_m).partition([4]), &pst_list[0]) };
+                s.record(ep_op.generics(g(&[bs_a, agents_per_policy])))?;
+            }
             Ok(())
         })
         .map_err(map_cuda_err)?;
@@ -860,9 +1086,9 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                 &mut env,
                 &policy,
                 &mut io,
-                &mut pst,
+                &mut pst_list,
                 &mut metric_accum,
-                &mut stats,
+                &mut stats_list,
             )?,
             Precision::Fp32 => capture::<E, M, f32>(
                 stream,
@@ -870,13 +1096,13 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                 &mut env,
                 &policy,
                 &mut io,
-                &mut pst,
+                &mut pst_list,
                 &mut metric_accum,
-                &mut stats,
+                &mut stats_list,
             )?,
         };
 
-        let use_per_slot = !slot_tags.is_empty() || !metric_specs.is_empty();
+        let use_per_slot = !slot_tags.is_empty() || !metric_specs.is_empty() || num_policies > 1;
         let prev_slot_ep = if use_per_slot {
             vec![[0.0; 3]; a]
         } else {
@@ -893,10 +1119,10 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             stream: Arc::clone(stream),
             _env: env,
             io,
-            pst,
+            pst_list,
             metric_accum,
-            _stats: stats,
-            loss_m,
+            _stats_list: stats_list,
+            loss_m_list,
             ep_m,
             stats_graph,
             bufs,
@@ -922,9 +1148,25 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         self.bufs.debug_rollout(&self.stream)
     }
 
-    /// Copies the learner's current policy weights to the host (synchronizes the stream; call outside the hot loop).
+    /// Copies policy `0`'s current weights to the host (synchronizes the stream; call outside the hot loop).
     pub fn policy_weights(&self) -> Result<PolicyWeights> {
         self.bufs.export_weights(&self.stream)
+    }
+
+    /// Copies independent policy `index`'s current weights to the host (`0..num_policies()`).
+    pub fn policy_weights_at(&self, index: usize) -> Result<PolicyWeights> {
+        self.bufs.export_weights_at(index, &self.stream)
+    }
+
+    /// Copies all `num_policies()` independent policies' current weights to the host.
+    pub fn policy_weights_all(&self) -> Result<Vec<PolicyWeights>> {
+        self.bufs.export_weights_all(&self.stream)
+    }
+
+    /// Number of independent policies trained in parallel (`PpoConfig::num_policies`).
+    #[must_use]
+    pub const fn num_policies(&self) -> usize {
+        self.cfg.num_policies
     }
 
     /// Environment steps per [`Ppo::iterate`] (`agents * horizon`).
@@ -1025,7 +1267,14 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         self.last_read_iter = self.iter_count;
         self.last_read_time = now;
 
-        let l = tensor_to_host(&self.loss_m, &self.stream)?;
+        let mut l = [0.0f32; ROW];
+        let inv_k = 1.0 / (self.cfg.num_policies as f32);
+        for loss_m in &self.loss_m_list {
+            let raw_l = tensor_to_host(loss_m, &self.stream)?;
+            for (dst, &src) in l.iter_mut().zip(&raw_l) {
+                *dst += src * inv_k;
+            }
+        }
         let mean_ret = f64::from(l[5]);
         let mean_ret2 = f64::from(l[6]);
         let mean_err2 = f64::from(l[7]);
@@ -1055,7 +1304,9 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             Vec::new()
         };
 
-        let (episodes, metrics, tags) = if self.slot_tags.is_empty() && self.metric_specs.is_empty()
+        let (episodes, metrics, tags) = if self.slot_tags.is_empty()
+            && self.metric_specs.is_empty()
+            && self.cfg.num_policies == 1
         {
             let ep = tensor_to_host(&self.ep_m, &self.stream)?;
             let [dl, dc, dr] = [0, 1, 2].map(|i| ep[i] - self.prev[i]);
@@ -1095,7 +1346,10 @@ impl<E: Env, M: Policy> Ppo<E, M> {
     ) -> Result<(Option<EpisodeStats>, Vec<MetricValue>, Vec<TagAxisStats>)> {
         let a = self.cfg.agents;
         let k = self.metric_specs.len();
-        let pst_h = tensor_to_host(&self.pst, &self.stream)?;
+        let mut pst_h = Vec::with_capacity(a * 8);
+        for pst in &self.pst_list {
+            pst_h.extend(tensor_to_host(pst, &self.stream)?);
+        }
         let (m_tot_h, m_stride) = match &self.metric_accum {
             Some(ma) => (tensor_to_host(&ma.m_tot, &self.stream)?, ma.stride),
             None => (Vec::new(), 0),

@@ -11,7 +11,6 @@
 pub mod env;
 #[cfg(feature = "cuda")]
 pub mod kernels;
-pub mod log;
 pub mod metrics;
 pub mod policy;
 #[cfg(feature = "cuda")]
@@ -23,6 +22,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
 pub use cuda_core::{Context as CudaContext, Stream as CudaStream};
+#[cfg(feature = "cuda")]
+pub use cutile::jit_cache;
 #[cfg(feature = "cuda")]
 pub use cutile::prelude::CudaGraph;
 #[cfg(feature = "cuda")]
@@ -74,6 +75,18 @@ pub fn map_cuda_err(err: impl core::fmt::Display) -> Error {
 #[must_use]
 pub fn is_cuda_available() -> bool {
     CudaContext::new(0).is_ok()
+}
+
+/// Enables cuTile's persistent, content-addressed on-disk cubin cache (`~/.cache/cutile/kernels`).
+///
+/// Idempotent: leaves any already-installed cache store untouched. Subsequent launches reuse
+/// cached cubins keyed by Tile IR bytecode + GPU target + `tileiras` binary fingerprint.
+#[cfg(feature = "cuda")]
+pub fn enable_jit_cache() -> Result<()> {
+    if !cutile::jit_cache::is_enabled() {
+        cutile::jit_cache::enable_default()?;
+    }
+    Ok(())
 }
 
 /// Allocates a zero-filled device tensor on `stream`.

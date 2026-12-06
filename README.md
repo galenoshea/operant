@@ -21,7 +21,7 @@ captured CUDA graphs. The trainer pairs PPO and Muon with pluggable policies
 Rust and compiled with the
 [NVIDIA CUDA Rust stack](https://github.com/NVIDIA/cuda-rust).
 
-`v0.4.0-alpha.2` is in active development. The project's longer-term scope
+`v0.4.0-alpha.3` is in active development. The project's longer-term scope
 includes agentic training and high-throughput inference.
 
 ## Quickstart
@@ -84,8 +84,9 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 
 ## Development
 
-The workspace is split into two crates:
-- [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, `HostPolicy`, and zero-dep observability (`ConsoleReporter`, `JsonlWriter`, `HtmlReport`)
+The workspace is split into three crates:
+- [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, `HostPolicy`, and raw `PpoStats`/`MetricSpec`/`SlotTag` contracts
+- [`crates/operant-monitor/`](crates/operant-monitor/) — complete observability: live interactive `ratatui` dashboard (optional `tui` feature), `ConsoleReporter`, live `JsonlWriter`, and offline interactive SVG `HtmlReport`
 - [`crates/operant-envs/`](crates/operant-envs/) — reference GPU + CPU environments (`CartPole`, `LunarLander`) and terminal examples
 
 Run the workspace checks from the repository root.

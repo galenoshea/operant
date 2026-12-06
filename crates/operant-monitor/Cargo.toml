@@ -1,0 +1,23 @@
+[package]
+name = "operant-monitor"
+description = "Complete observability for Operant: live interactive ratatui dashboard, console reporter, live JSONL logger, and offline SVG HTML reports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["rl", "observability", "tui", "ratatui", "ppo"]
+categories = ["command-line-interface", "visualization", "science"]
+
+[lints]
+workspace = true
+
+[features]
+default = ["tui"]
+tui = ["dep:ratatui"]
+
+[dependencies]
+operant = { version = "0.4.0-alpha.3", path = "../operant", default-features = false }
+ratatui = { workspace = true, optional = true }

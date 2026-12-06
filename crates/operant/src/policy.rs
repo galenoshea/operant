@@ -386,6 +386,8 @@ mod gpu {
     /// Static dimensions and optimizer constants passed to [`Policy::build`].
     #[derive(Clone, Copy, Debug)]
     pub struct PolicyBuildSpec {
+        /// Index of this policy (`0..num_policies`) when training multiple independent policies.
+        pub policy_index: usize,
         /// Total parallel agents.
         pub agents: usize,
         /// Rollout horizon `T` (`16`, `32`, or `64`).
@@ -596,15 +598,21 @@ mod gpu {
     const B_BLK: usize = 4;
 
     /// 2-layer recurrent MinGRU policy (`Encoder -> 2× MinGRU(hidden) -> Decoder`, no biases, Muon optimizer).
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub struct MinGru {
         /// Recurrent hidden width (`32`, `64`, or `128`; default `32`).
         pub hidden: usize,
+        /// Optional initial checkpoints used to warm-start policy `0..num_policies` instead of
+        /// random initialization (when shorter than `num_policies`, falls back to index `0`).
+        pub initial_weights: Vec<PolicyWeights>,
     }
 
     impl Default for MinGru {
         fn default() -> Self {
-            Self { hidden: HIDDEN }
+            Self {
+                hidden: HIDDEN,
+                initial_weights: Vec::new(),
+            }
         }
     }
 
@@ -612,8 +620,54 @@ mod gpu {
         /// Creates a `MinGru` policy with the given hidden width (`32`, `64`, or `128`).
         #[must_use]
         pub const fn with_hidden(hidden: usize) -> Self {
-            Self { hidden }
+            Self {
+                hidden,
+                initial_weights: Vec::new(),
+            }
         }
+
+        /// Warm-starts training from saved [`PolicyWeights`] instead of random initialization.
+        ///
+        /// Pass one checkpoint to seed all policies, or one per independent policy (`0..num_policies`).
+        #[must_use]
+        pub fn with_initial_weights(mut self, weights: Vec<PolicyWeights>) -> Self {
+            self.initial_weights = weights;
+            self
+        }
+    }
+
+    /// Packs exported [`PolicyWeights`] back into the `[16, H, H]` device weight layout.
+    fn pack_mingru_weights(w: &PolicyWeights, h: usize, obs_stride: usize) -> Result<Vec<f32>> {
+        if w.hidden != h || w.obs_stride != obs_stride {
+            return Err(Error::Config(format!(
+                "warm-start PolicyWeights dims (hidden={}, obs_stride={}) do not match policy (hidden={h}, obs_stride={obs_stride})",
+                w.hidden, w.obs_stride
+            )));
+        }
+        let mut out = vec![0.0_f32; 16 * h * h];
+        let mut set = |slot: usize, k: usize, j: usize, val: f32| {
+            out[(slot * h + k) * h + j] = val;
+        };
+        for k in 0..obs_stride {
+            for j in 0..h {
+                set(8, k, j, w.enc[k * h + j]);
+            }
+        }
+        let gru_cols = 4 * h;
+        for layer in 0..2 {
+            for k in 0..h {
+                let row = (layer * h + k) * gru_cols;
+                for j in 0..(3 * h) {
+                    set(layer * 4 + j / h, k, j % h, w.gru[row + j]);
+                }
+            }
+        }
+        for k in 0..h {
+            for j in 0..ROW {
+                set(12, k, j, w.dec[k * ROW + j]);
+            }
+        }
+        Ok(out)
     }
 
     /// Device state for [`MinGru`].
@@ -701,7 +755,15 @@ mod gpu {
             let tc = spec.horizon / 4;
             let dec_r = tb.min(128);
             let dec_nr = tb / dec_r;
-            let w_host = init_mingru_weights(spec.seed, h, spec.obs_dim, spec.n_actions);
+            let w_host = if let Some(init_w) = self
+                .initial_weights
+                .get(spec.policy_index)
+                .or_else(|| self.initial_weights.first())
+            {
+                pack_mingru_weights(init_w, h, spec.obs_stride)?
+            } else {
+                init_mingru_weights(spec.seed, h, spec.obs_dim, spec.n_actions)
+            };
             let act = || zeros(stream, &[spec.nb, tb, h]);
             let dw = || zeros(stream, &[spec.ch, h, h]);
             let mut slot_st1 = Vec::with_capacity(spec.num_slots);

@@ -1498,6 +1498,39 @@ mod k {
         out.store(t);
     }
 
+    /// Copies contiguous `[N_dst, F]` rows starting at block `block_start` from `src` into `dst`.
+    /// Grid: `(N_dst / BM, 1, 1)`.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn copy_rows_from<const BM: i32, const F: i32>(
+        dst: &mut Tensor<f32, { [BM, F] }>,
+        src: &Tensor<f32, { [-1, F] }>,
+        block_start: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let t: Tile<f32, { [BM, F] }> = src
+            .partition(shape![BM, F])
+            .load([pid.0 + block_start, 0i32]);
+        dst.store(t);
+    }
+
+    /// Copies all rows of `src` into `dst` at block range `[block_start, block_end)`.
+    /// Grid: `(N_dst / BM, 1, 1)`. Blocks outside `[block_start, block_end)` are no-ops.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn copy_rows_into<const BM: i32, const F: i32>(
+        dst: &mut Tensor<f32, { [BM, F] }>,
+        src: &Tensor<f32, { [-1, F] }>,
+        block_start: i32,
+        block_end: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        if pid.0 >= block_start && pid.0 < block_end {
+            let t: Tile<f32, { [BM, F] }> = src
+                .partition(shape![BM, F])
+                .load([pid.0 - block_start, 0i32]);
+            dst.store(t);
+        }
+    }
+
     /// Cosine learning-rate schedule evaluated on the device: `lr = min + 0.5 (base - min)(1 + cos(pi it / total))`,
     /// then `it += 1` (one call per training iteration).
     #[cutile::entry()]
