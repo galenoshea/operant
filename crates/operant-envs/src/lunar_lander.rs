@@ -11,17 +11,15 @@
 use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
-use cuda_async::cuda_graph::Scope;
-#[cfg(feature = "cuda")]
-use cuda_async::error::DeviceError;
-#[cfg(feature = "cuda")]
 use cutile::prelude::*;
 
 #[cfg(feature = "cuda")]
-use operant::env::{Env, ROW, StepIo};
+use operant::env::{Env, EnvSpec, ROW, Scope, StepIo, copy_tensor_2d};
+#[cfg(feature = "cuda")]
+use operant::kernels::generics;
 use operant::rng::Xoshiro256PlusPlus;
 #[cfg(feature = "cuda")]
-use operant::{CudaStream, Error, GpuTensor, Result, map_cuda_err, tensor_from_host};
+use operant::{CudaStream, Error, GpuTensor, Result, tensor_from_host};
 
 /// Number of observation features per Lunar Lander slot.
 pub const LUNAR_LANDER_OBS_DIM: usize = 8;
@@ -646,43 +644,16 @@ impl LunarLander {
 
 #[cfg(feature = "cuda")]
 impl Env for LunarLander {
-    fn obs_dim(&self) -> usize {
-        LUNAR_LANDER_OBS_DIM
-    }
-
-    fn n_actions(&self) -> usize {
-        LUNAR_LANDER_ACTIONS
-    }
-
-    fn num_envs(&self) -> usize {
-        self.n
+    fn spec(&self) -> EnvSpec {
+        EnvSpec::new(self.n, LUNAR_LANDER_OBS_DIM, LUNAR_LANDER_ACTIONS)
     }
 
     fn reset(&mut self, stream: &Arc<CudaStream>, io: &mut StepIo<'_>) -> Result<()> {
-        io.validate(self.n, ROW).map_err(map_cuda_err)?;
-        // SAFETY: `self.n % LBM == 0`; shapes `[n, 16]` match `copy_row`.
-        unsafe {
-            operant::kernels::copy_row(
-                (&mut self.state).partition([LBM, STATE_COLS]),
-                &self.init_state,
-            )
-            .generics(vec!["f32".into(), LBM.to_string(), STATE_COLS.to_string()])
-            .sync_on(stream)
-            .map_err(map_cuda_err)?;
-            operant::kernels::copy_row((&mut *io.obs).partition([LBM, ROW]), &self.init_obs)
-                .generics(vec!["f32".into(), LBM.to_string(), ROW.to_string()])
-                .sync_on(stream)
-                .map_err(map_cuda_err)?;
-        }
-        Ok(())
+        copy_tensor_2d(stream, &mut self.state, &self.init_state)?;
+        copy_tensor_2d(stream, io.obs, &self.init_obs)
     }
 
-    fn record_step(
-        &mut self,
-        scope: &Scope,
-        io: &mut StepIo<'_>,
-    ) -> core::result::Result<(), DeviceError> {
-        io.validate(self.n, ROW)?;
+    fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
         // SAFETY: `self.n % LBM == 0`; validated shapes match `lunar_lander_step_kernel`.
         let op = unsafe {
             lander_kernels::lunar_lander_step_kernel(
@@ -694,7 +665,7 @@ impl Env for LunarLander {
                 io.actions,
             )
         };
-        scope.record(op.generics(vec![LBM.to_string()]))?;
+        scope.record(op.generics(generics![LBM]))?;
         Ok(())
     }
 }

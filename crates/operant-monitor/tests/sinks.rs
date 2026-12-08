@@ -1,10 +1,10 @@
-//! Pure-Rust unit tests for `ConsoleReporter`, `JsonlWriter`, `HtmlReport`, and `MultiSink`.
+//! Pure-Rust unit tests for `ConsoleReporter`, `JsonlWriter`, and `MultiSink`.
 //! Runs cleanly both with default `tui` feature and with `--no-default-features` (zero external deps).
 
 use operant::metrics::{
     EpisodeStats, MetricAgg, MetricValue, PpoStats, TagAxisStats, TagGroupStats,
 };
-use operant_monitor::{ConsoleReporter, HtmlReport, JsonlWriter, MultiSink, RunSink};
+use operant_monitor::{ConsoleReporter, JsonlWriter, MultiSink, RunSink};
 
 fn sample_stats(iter: usize, ret: f32) -> PpoStats {
     PpoStats {
@@ -113,30 +113,19 @@ fn jsonl_writer_escapes_strings_and_sanitizes_non_finite_floats() {
 }
 
 #[test]
-fn html_report_and_multi_sink_generate_offline_self_contained_report() {
+fn multi_sink_fans_out_to_jsonl_and_console() {
     let dir = std::env::temp_dir().join(format!("operant_monitor_test_{}", std::process::id()));
-    let html_path = dir.join("report.html");
     let jsonl_path = dir.join("metrics.jsonl");
 
     let mut sink = MultiSink::new()
         .with(JsonlWriter::create(&jsonl_path).expect("jsonl"))
-        .with(HtmlReport::new(&html_path, "Test </script> Run").live_every(2));
+        .with(ConsoleReporter::to_writer(Vec::<u8>::new()).with_title("Test Run"));
 
-    let mut st1 = sample_stats(1, 20.0);
-    st1.metrics[0].name = "rew_</script>_safe".into();
+    let st1 = sample_stats(1, 20.0);
     let st2 = sample_stats(2, 65.0);
     sink.log(&st1).expect("log 1");
     sink.log(&st2).expect("log 2");
     sink.finish().expect("finish");
-
-    let html = std::fs::read_to_string(&html_path).expect("read html");
-    assert!(html.starts_with("<!DOCTYPE html>"));
-    assert!(html.contains("Test &lt;/script&gt; Run"));
-    assert!(
-        !html.contains("<script src") && !html.contains("<link ") && !html.contains("https://")
-    );
-    assert!(html.contains("rew_<\\/script>_safe"));
-    assert!(html.contains("Reward Dissection"));
 
     let jsonl = std::fs::read_to_string(&jsonl_path).expect("read jsonl");
     assert_eq!(jsonl.lines().count(), 2);

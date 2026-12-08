@@ -1,6 +1,6 @@
 [package]
 name = "operant-monitor"
-description = "Complete observability for Operant: live interactive ratatui dashboard, console reporter, live JSONL logger, and offline SVG HTML reports."
+description = "Terminal and log observability for Operant: live interactive ratatui dashboard, console reporter, live JSONL logger, and Session harness."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,8 @@ workspace = true
 [features]
 default = ["tui"]
 tui = ["dep:ratatui"]
+cuda = ["operant/cuda"]
 
 [dependencies]
-operant = { version = "0.4.0-alpha.3", path = "../operant", default-features = false }
+operant = { version = "0.4.0-alpha.4", path = "../operant", default-features = false }
 ratatui = { workspace = true, optional = true }

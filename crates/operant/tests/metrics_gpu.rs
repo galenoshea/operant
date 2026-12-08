@@ -4,10 +4,8 @@
 
 use std::sync::Arc;
 
-use cuda_async::cuda_graph::Scope;
-use cuda_async::error::DeviceError;
 use cutile::prelude::*;
-use operant::env::{Env, MetricSpec, ROW, SlotTag, StepIo};
+use operant::env::{Env, EnvHarness, EnvSpec, MetricSpec, ROW, Scope, StepIo};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::{CudaContext, CudaStream, Error, GpuTensor, Result, is_cuda_available, zeros};
 
@@ -116,52 +114,30 @@ impl TaggedMetricEnv {
 }
 
 impl Env for TaggedMetricEnv {
-    fn obs_dim(&self) -> usize {
-        2
-    }
-
-    fn n_actions(&self) -> usize {
-        4
-    }
-
-    fn num_envs(&self) -> usize {
-        self.slots
-    }
-
-    fn metric_specs(&self) -> &[MetricSpec] {
-        if self.single_metric {
+    fn spec(&self) -> EnvSpec {
+        let tracks = (0..self.slots).map(|i| (i % 2) as u16).collect();
+        let roles = (0..self.slots).map(|i| (i % 4) as u16).collect();
+        let metrics: &[MetricSpec] = if self.single_metric {
             &ONE_METRIC
         } else {
             &THREE_METRICS
-        }
-    }
-
-    fn slot_tags(&self) -> Vec<SlotTag> {
-        let tracks = (0..self.slots).map(|i| (i % 2) as u16).collect();
-        let roles = (0..self.slots).map(|i| (i % 4) as u16).collect();
-        vec![
-            SlotTag::new("track", ["short", "long"], tracks),
-            SlotTag::new("role", ["alpha", "beta", "gamma", "delta"], roles),
-        ]
-    }
-
-    fn action_names(&self) -> &[&str] {
-        &ACT_NAMES
+        };
+        EnvSpec::new(self.slots, 2, 4)
+            .metrics(metrics)
+            .actions(ACT_NAMES)
+            .tag("track", ["short", "long"], tracks)
+            .tag("role", ["alpha", "beta", "gamma", "delta"], roles)
     }
 
     fn reset(&mut self, _stream: &Arc<CudaStream>, _io: &mut StepIo<'_>) -> Result<()> {
         Ok(())
     }
 
-    fn record_step(
-        &mut self,
-        scope: &Scope,
-        io: &mut StepIo<'_>,
-    ) -> core::result::Result<(), DeviceError> {
+    fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
         let metrics = io
             .metrics
             .as_deref_mut()
-            .ok_or_else(|| DeviceError::Launch("expected io.metrics to be allocated".into()))?;
+            .ok_or_else(|| Error::Config("expected io.metrics to be allocated".into()))?;
         let stride = metrics.shape()[1] as usize;
         // SAFETY: `self.slots % TEST_BM == 0` and every tensor shape is validated by `StepIo::validate`.
         unsafe {
@@ -323,38 +299,21 @@ fn rejects_invalid_env_observability_metadata_before_gpu_alloc() {
         bad_action_names: bool,
     }
     impl Env for BadMetaEnv {
-        fn obs_dim(&self) -> usize {
-            2
-        }
-        fn n_actions(&self) -> usize {
-            2
-        }
-        fn num_envs(&self) -> usize {
-            256
-        }
-        fn metric_specs(&self) -> &[MetricSpec] {
+        fn spec(&self) -> EnvSpec {
+            let mut spec = EnvSpec::new(256, 2, 2);
             if self.dup_metrics {
                 const DUP: [MetricSpec; 2] = [MetricSpec::sum("x"), MetricSpec::mean("x")];
-                &DUP
-            } else {
-                &[]
+                spec = spec.metrics(&DUP);
             }
-        }
-        fn action_names(&self) -> &[&str] {
             if self.bad_action_names {
-                &["only_one"]
-            } else {
-                &[]
+                spec = spec.actions(["only_one"]);
             }
+            spec
         }
         fn reset(&mut self, _stream: &Arc<CudaStream>, _io: &mut StepIo<'_>) -> Result<()> {
             Ok(())
         }
-        fn record_step(
-            &mut self,
-            _scope: &Scope,
-            _io: &mut StepIo<'_>,
-        ) -> core::result::Result<(), DeviceError> {
+        fn record_step(&mut self, _scope: &Scope, _io: &mut StepIo<'_>) -> Result<()> {
             Ok(())
         }
     }
@@ -384,4 +343,177 @@ fn rejects_invalid_env_observability_metadata_before_gpu_alloc() {
         ),
         Err(Error::Config(_))
     ));
+}
+
+#[test]
+fn gpu_reward_terms_and_live_role_weight_updates_work() {
+    if !is_cuda_available() {
+        return;
+    }
+    struct WeightedMetricEnv {
+        slots: usize,
+        ticks: GpuTensor<f32>,
+        single_metric: bool,
+    }
+    impl WeightedMetricEnv {
+        fn new(stream: &Arc<CudaStream>, slots: usize, single_metric: bool) -> Result<Self> {
+            Ok(Self {
+                slots,
+                ticks: zeros(stream, &[slots, 1])?,
+                single_metric,
+            })
+        }
+    }
+    impl Env for WeightedMetricEnv {
+        fn spec(&self) -> EnvSpec {
+            let half = self.slots / 2;
+            if self.single_metric {
+                const SINGLE_REW: [MetricSpec; 1] = [MetricSpec::reward("done_flag", 5.0)];
+                return EnvSpec::new(self.slots, 2, 4)
+                    .metrics(&SINGLE_REW)
+                    .role_ranges([("A", half), ("B", half)])
+                    .role_reward_weights("B", &[("done_flag", 9.0)]);
+            }
+            const REW_METRICS: [MetricSpec; 3] = [
+                MetricSpec::reward("rew_bonus", 1.0),
+                MetricSpec::reward_mean("speed", 0.0),
+                MetricSpec::sum("done_flag"),
+            ];
+            EnvSpec::new(self.slots, 2, 4)
+                .metrics(&REW_METRICS)
+                .role_ranges([("A", half), ("B", half)])
+                .role_reward_weights("B", &[("rew_bonus", 0.0), ("speed", 0.5)])
+        }
+        fn reset(&mut self, _stream: &Arc<CudaStream>, _io: &mut StepIo<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
+            let metrics = io
+                .metrics
+                .as_deref_mut()
+                .ok_or_else(|| Error::Config("expected io.metrics".into()))?;
+            let stride = metrics.shape()[1] as usize;
+            // SAFETY: `self.slots % TEST_BM == 0` and tensors are validated contiguous shapes.
+            unsafe {
+                scope.record(
+                    test_metric_kernels::step_tagged(
+                        (&mut self.ticks).partition([TEST_BM, 1]),
+                        io.obs.partition([TEST_BM, ROW]),
+                        io.rewards.partition([TEST_BM, 1]),
+                        io.terminated.partition([TEST_BM, 1]),
+                        io.truncated.partition([TEST_BM, 1]),
+                        metrics.partition([TEST_BM, stride]),
+                    )
+                    .generics(vec![TEST_BM.to_string(), stride.to_string()]),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let ctx = CudaContext::new(0).expect("ctx");
+    let stream = ctx.new_stream().expect("stream");
+
+    // 1. Verify M=1 (combine_rewards_1) + per-role override via EnvHarness.
+    {
+        let env = WeightedMetricEnv::new(&stream, 32, true).expect("env m1");
+        let mut h = EnvHarness::new(stream.clone(), env).expect("harness m1");
+        let zeros_act = [0.0_f32; 32];
+        let mut snap = h.step(&zeros_act).expect("step 1");
+        for _ in 0..3 {
+            snap = h.step(&zeros_act).expect("step");
+        }
+        // Even slots terminate on step 4 (`done_flag == 1.0`), odd slots on step 8.
+        assert!((snap.rewards[0] - 5.0).abs() < 1e-5);
+        assert!((snap.rewards[16] - 9.0).abs() < 1e-5);
+        assert!(snap.rewards[1].abs() < 1e-5);
+
+        h.set_role_reward_weights("A", &[("done_flag", -2.5)])
+            .expect("update A");
+        for _ in 0..4 {
+            snap = h.step(&zeros_act).expect("step");
+        }
+        assert!((snap.rewards[0] - (-2.5)).abs() < 1e-5);
+        assert!((snap.rewards[16] - 9.0).abs() < 1e-5);
+    }
+
+    // 2. Verify M=4 inside Ppo + live `set_reward_weights` / `set_role_reward_weights`.
+    let cfg = small_cfg();
+    let env = WeightedMetricEnv::new(&stream, cfg.agents, false).expect("env m4");
+    let mut ppo = Ppo::new(&stream, cfg, env).expect("ppo");
+
+    // Warm up 1 iter so subsequent 2-iter windows cover exactly 32 flushed steps (8 short + 4 long eps).
+    ppo.iterate().expect("warmup");
+    let _ = ppo.read_stats().expect("warmup drain");
+
+    ppo.iterate().expect("iter 1");
+    ppo.iterate().expect("iter 2");
+    let st1 = ppo.read_stats().expect("stats 1");
+    let roles1 = st1.tag("role").expect("role axis");
+    let ret_a1 = roles1
+        .group("A")
+        .expect("A")
+        .episodes
+        .expect("A ep")
+        .mean_return;
+    let ret_b1 = roles1
+        .group("B")
+        .expect("B")
+        .episodes
+        .expect("B ep")
+        .mean_return;
+    assert!(
+        (ret_a1 - (320.0 / 12.0)).abs() < 1e-4,
+        "expected Role A mean_return 26.6667, got {ret_a1}"
+    );
+    assert!(
+        (ret_b1 - 40.0).abs() < 1e-4,
+        "expected Role B mean_return 40.0, got {ret_b1}"
+    );
+
+    ppo.set_reward_weights(&[("rew_bonus", 0.0), ("speed", 0.0), ("done_flag", 10.0)])
+        .expect("set_reward_weights");
+    ppo.set_role_reward_weights("B", &[("done_flag", -3.0)])
+        .expect("set_role_reward_weights");
+
+    assert!(matches!(
+        ppo.set_reward_weights(&[("nonexistent", 1.0)]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        ppo.set_reward_weights(&[("done_flag", f32::NAN)]),
+        Err(Error::Config(_))
+    ));
+    assert!(matches!(
+        ppo.set_role_reward_weights("NO_SUCH_ROLE", &[("done_flag", 1.0)]),
+        Err(Error::Config(_))
+    ));
+
+    // Flush one transition horizon so boundary episodes reflect only the new weights, then measure.
+    ppo.iterate().expect("flush");
+    let _ = ppo.read_stats().expect("drain");
+    ppo.iterate().expect("iter after 1");
+    ppo.iterate().expect("iter after 2");
+    let st2 = ppo.read_stats().expect("stats 2");
+    let roles2 = st2.tag("role").expect("role axis 2");
+    let ret_a2 = roles2
+        .group("A")
+        .expect("A")
+        .episodes
+        .expect("A ep")
+        .mean_return;
+    let ret_b2 = roles2
+        .group("B")
+        .expect("B")
+        .episodes
+        .expect("B ep")
+        .mean_return;
+    assert!(
+        (ret_a2 - 10.0).abs() < 1e-4,
+        "expected Role A live-updated return 10.0, got {ret_a2}"
+    );
+    assert!(
+        (ret_b2 - (-3.0)).abs() < 1e-4,
+        "expected Role B live-updated return -3.0, got {ret_b2}"
+    );
 }

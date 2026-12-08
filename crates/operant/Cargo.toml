@@ -22,4 +22,18 @@ cuda = ["dep:cuda-async", "dep:cuda-core", "dep:cutile"]
 cuda-async = { workspace = true, optional = true }
 cuda-core = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
+
+[dev-dependencies]
 tempfile.workspace = true
+
+[[test]]
+name = "muon_step"
+required-features = ["cuda"]
+
+[[test]]
+name = "ppo_config"
+required-features = ["cuda"]
+
+[[test]]
+name = "ppo_seq_grad"
+required-features = ["cuda"]

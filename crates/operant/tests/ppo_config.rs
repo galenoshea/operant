@@ -1,9 +1,7 @@
 //! Config and environment contract validation runs before GPU allocations.
 use std::sync::Arc;
 
-use cuda_async::cuda_graph::Scope;
-use cuda_async::error::DeviceError;
-use operant::env::{Env, ROW, StepIo};
+use operant::env::{Env, EnvLayout, EnvSpec, ROW, Scope, StepIo};
 use operant::ppo::{Ppo, PpoConfig};
 use operant::{CudaContext, CudaStream, Error, Result, is_cuda_available, tensor_from_host, zeros};
 
@@ -22,23 +20,13 @@ struct StubEnv {
 }
 
 impl Env for StubEnv {
-    fn num_envs(&self) -> usize {
-        self.agents
-    }
-    fn obs_dim(&self) -> usize {
-        self.obs_dim
-    }
-    fn n_actions(&self) -> usize {
-        self.n_actions
+    fn spec(&self) -> EnvSpec {
+        EnvSpec::new(self.agents, self.obs_dim, self.n_actions)
     }
     fn reset(&mut self, _stream: &Arc<CudaStream>, _io: &mut StepIo<'_>) -> Result<()> {
         Ok(())
     }
-    fn record_step(
-        &mut self,
-        _scope: &Scope,
-        _io: &mut StepIo<'_>,
-    ) -> core::result::Result<(), DeviceError> {
+    fn record_step(&mut self, _scope: &Scope, _io: &mut StepIo<'_>) -> Result<()> {
         Ok(())
     }
 }
@@ -120,6 +108,15 @@ fn rejects_invalid_tensor_shapes_before_gpu_launch() {
     let mut truncated = zeros(&stream, &[16, 1]).expect("truncation buffer");
     let mut mask = zeros(&stream, &[16, ROW]).expect("mask buffer");
     let io = StepIo {
+        layout: EnvLayout {
+            num_envs: 16,
+            obs_dim: 4,
+            obs_stride: ROW,
+            n_actions: 2,
+            uses_action_mask: false,
+            metric_count: 0,
+            metric_stride: 0,
+        },
         obs: &mut obs,
         actions: &actions,
         rewards: &mut rewards,
@@ -128,7 +125,7 @@ fn rejects_invalid_tensor_shapes_before_gpu_launch() {
         mask: &mut mask,
         metrics: None,
     };
-    assert!(io.validate(16, ROW).is_err());
+    assert!(io.validate().is_err());
 }
 
 #[test]

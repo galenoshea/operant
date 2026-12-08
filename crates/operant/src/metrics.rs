@@ -31,31 +31,68 @@ pub enum MetricAgg {
 }
 
 /// Static descriptor for one custom GPU environment metric channel written into `StepIo::metrics`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MetricSpec {
     /// Short metric name (e.g. `"speed_mps"`, `"rew_overtake"`, `"collisions"`).
     pub name: &'static str,
     /// Episode aggregation rule ([`MetricAgg::Sum`] or [`MetricAgg::Mean`]).
     pub agg: MetricAgg,
+    /// Optional default reward weight.
+    ///
+    /// When any channel in an environment's `EnvSpec` sets `reward_weight` (via
+    /// [`Self::reward`] or [`Self::reward_mean`]), Operant computes
+    /// `StepIo::rewards[i] = sum_k StepIo::metrics[i, k] * weight[i, k]` on the GPU immediately
+    /// after `Env::record_step`. Diagnostic-only channels (`None`) have weight `0.0`.
+    pub reward_weight: Option<f32>,
 }
 
 impl MetricSpec {
-    /// Declares a metric summed over each episode and reported as the mean episode sum.
+    /// Declares a diagnostic metric summed over each episode and reported as the mean episode sum.
     #[must_use]
     pub const fn sum(name: &'static str) -> Self {
         Self {
             name,
             agg: MetricAgg::Sum,
+            reward_weight: None,
         }
     }
 
-    /// Declares a metric averaged per step across completed episodes.
+    /// Declares a diagnostic metric averaged per step across completed episodes.
     #[must_use]
     pub const fn mean(name: &'static str) -> Self {
         Self {
             name,
             agg: MetricAgg::Mean,
+            reward_weight: None,
         }
+    }
+
+    /// Declares a weighted reward term summed over each episode (`MetricAgg::Sum`) with
+    /// initial weight `default_weight` (updatable live via `Ppo::set_reward_weights`).
+    #[must_use]
+    pub const fn reward(name: &'static str, default_weight: f32) -> Self {
+        Self {
+            name,
+            agg: MetricAgg::Sum,
+            reward_weight: Some(default_weight),
+        }
+    }
+
+    /// Declares a weighted reward term reported as a per-step mean (`MetricAgg::Mean`) with
+    /// initial per-step weight `default_weight` (updatable live via `Ppo::set_reward_weights`).
+    #[must_use]
+    pub const fn reward_mean(name: &'static str, default_weight: f32) -> Self {
+        Self {
+            name,
+            agg: MetricAgg::Mean,
+            reward_weight: Some(default_weight),
+        }
+    }
+
+    /// Returns `true` when this channel participates in GPU weighted reward combination.
+    #[must_use]
+    pub const fn is_reward_term(&self) -> bool {
+        self.reward_weight.is_some()
     }
 }
 

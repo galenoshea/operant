@@ -212,7 +212,7 @@ where
         return train_fn(&ctx);
     }
 
-    let mut terminal = ratatui::try_init().map_err(|e| Error::Io(e.to_string()))?;
+    let mut terminal = ratatui::try_init()?;
     let _guard = TerminalGuard;
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -257,7 +257,7 @@ where
             }
 
             if let Err(e) = terminal.draw(|f| ui::render(f, &dash)) {
-                ui_err = Some(Error::Io(e.to_string()));
+                ui_err = Some(Error::Io(e));
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
@@ -278,14 +278,14 @@ where
                     },
                     Ok(_) => {}
                     Err(e) => {
-                        ui_err = Some(Error::Io(e.to_string()));
+                        ui_err = Some(Error::Io(e));
                         stop.store(true, Ordering::Relaxed);
                         break;
                     }
                 },
                 Ok(false) => {}
                 Err(e) => {
-                    ui_err = Some(Error::Io(e.to_string()));
+                    ui_err = Some(Error::Io(e));
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }

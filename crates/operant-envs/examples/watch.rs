@@ -1,6 +1,6 @@
 //! Watch a trained CartPole policy in the terminal.
 //!
-//! `cargo run --release -p operant --example watch -- [checkpoint] [--seed N]`
+//! `cargo run --release -p operant-envs --no-default-features --example watch -- [checkpoint] [--seed N]`
 //!
 //! Loads the policy saved by `cargo train` (default `checkpoints/cartpole.policy`) and runs it greedily at 50 Hz on one
 //! CartPole with exactly the dynamics the GPU trained on. `q` / `Esc` / `Ctrl-C` quits.
@@ -42,8 +42,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut policy = HostPolicy::new(weights);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut reset = || core::array::from_fn(|_| rng.uniform_f32(-0.04, 0.04));
-    // The GPU policy resets its recurrent state only on true terminals (not time-limit truncations).
-    let (mut state, mut tick, mut episode, mut terminal_obs) = (reset(), 0, 1, false);
+    // The GPU policy resets its recurrent state whenever the episode ends (terminal or time limit).
+    let (mut state, mut tick, mut episode, mut reset_h) = (reset(), 0, 1, false);
 
     let mut terminal = ratatui::try_init()?;
     let result = loop {
@@ -82,10 +82,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             Err(e) => break Err(e),
             _ => {}
         }
-        let (next, terminated) = cartpole_step(state, policy.forward(state, terminal_obs).greedy());
+        let (next, terminated) = cartpole_step(state, policy.act_greedy(&state, reset_h));
         tick += 1;
-        terminal_obs = terminated;
-        state = if terminated || tick >= CARTPOLE_MAX_STEPS {
+        let done = terminated || tick >= CARTPOLE_MAX_STEPS;
+        reset_h = done;
+        state = if done {
             (tick, episode) = (0, episode + 1);
             reset()
         } else {

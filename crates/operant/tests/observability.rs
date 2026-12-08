@@ -109,7 +109,17 @@ fn metric_stride_powers_of_two() {
     assert_eq!(metric_stride(9), 16);
     assert_eq!(metric_stride(MAX_METRICS), 16);
     assert_eq!(MetricSpec::sum("a").agg, MetricAgg::Sum);
+    assert!(!MetricSpec::sum("a").is_reward_term());
     assert_eq!(MetricSpec::mean("b").agg, MetricAgg::Mean);
+    assert!(!MetricSpec::mean("b").is_reward_term());
+    let r1 = MetricSpec::reward("c", 2.5);
+    assert_eq!(r1.agg, MetricAgg::Sum);
+    assert_eq!(r1.reward_weight, Some(2.5));
+    assert!(r1.is_reward_term());
+    let r2 = MetricSpec::reward_mean("d", -0.15);
+    assert_eq!(r2.agg, MetricAgg::Mean);
+    assert_eq!(r2.reward_weight, Some(-0.15));
+    assert!(r2.is_reward_term());
 }
 
 #[test]

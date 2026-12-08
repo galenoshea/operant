@@ -14,7 +14,7 @@ workspace = true
 
 [features]
 default = ["cuda"]
-cuda = ["operant/cuda", "dep:cuda-async", "dep:cuda-core", "dep:cutile"]
+cuda = ["operant/cuda", "operant-monitor/cuda", "dep:cuda-async", "dep:cuda-core", "dep:cutile"]
 
 [dependencies]
 operant = { path = "../operant", default-features = false }
@@ -23,4 +23,34 @@ cuda-core = { workspace = true, optional = true }
 cutile = { workspace = true, optional = true }
 
 [dev-dependencies]
+operant-monitor = { path = "../operant-monitor" }
 ratatui.workspace = true
+
+[[bench]]
+name = "throughput"
+harness = false
+required-features = ["cuda"]
+
+[[example]]
+name = "quickstart"
+required-features = ["cuda"]
+
+[[example]]
+name = "train"
+required-features = ["cuda"]
+
+[[test]]
+name = "general_envs_and_policies"
+required-features = ["cuda"]
+
+[[test]]
+name = "lunar_lander"
+required-features = ["cuda"]
+
+[[test]]
+name = "policy_parity"
+required-features = ["cuda"]
+
+[[test]]
+name = "ppo_train"
+required-features = ["cuda"]

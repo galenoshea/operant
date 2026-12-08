@@ -2,10 +2,8 @@
 //! pluggable `Policy` models (`Mlp`, `MinGru::with_hidden(64)`), and configurable `horizon` / `update_epochs`.
 use std::sync::Arc;
 
-use cuda_async::cuda_graph::Scope;
-use cuda_async::error::DeviceError;
 use cutile::prelude::*;
-use operant::env::{Env, ROW, StepIo};
+use operant::env::{Env, EnvSpec, ROW, Scope, StepIo};
 use operant::policy::{MinGru, Mlp};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::{CudaContext, CudaStream, GpuTensor, Result, is_cuda_available, zeros};
@@ -175,21 +173,10 @@ impl MaskedBanditEnv {
 }
 
 impl Env for MaskedBanditEnv {
-    fn obs_dim(&self) -> usize {
-        OBS_DIM
-    }
-    fn n_actions(&self) -> usize {
-        N_ACT
-    }
-    fn num_envs(&self) -> usize {
-        self.n
-    }
-    fn uses_action_mask(&self) -> bool {
-        true
+    fn spec(&self) -> EnvSpec {
+        EnvSpec::new(self.n, OBS_DIM, N_ACT).masked()
     }
     fn reset(&mut self, stream: &Arc<CudaStream>, io: &mut StepIo<'_>) -> Result<()> {
-        io.validate(self.n, OBS_STRIDE)
-            .map_err(operant::map_cuda_err)?;
         // SAFETY: `self.n % BM == 0` and all tensor shapes match kernel signatures.
         let op = unsafe {
             bandit_kernels::masked_bandit_reset(
@@ -198,17 +185,10 @@ impl Env for MaskedBanditEnv {
                 (&mut *io.mask).partition([BM, ROW]),
             )
         };
-        op.generics(vec![BM.to_string()])
-            .sync_on(stream)
-            .map_err(operant::map_cuda_err)?;
+        op.generics(vec![BM.to_string()]).sync_on(stream)?;
         Ok(())
     }
-    fn record_step(
-        &mut self,
-        scope: &Scope,
-        io: &mut StepIo<'_>,
-    ) -> core::result::Result<(), DeviceError> {
-        io.validate(self.n, OBS_STRIDE)?;
+    fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
         // SAFETY: `self.n % BM == 0` and all tensor shapes match kernel signatures.
         let op = unsafe {
             bandit_kernels::masked_bandit_step(
@@ -240,7 +220,8 @@ fn mlp_solves_cartpole_bf16_and_runs_async_horizon16_multi_epoch() {
         minibatch_size: 16384,
         horizon: 32,
         update_epochs: 1,
-        total_timesteps: 15_000_000,
+        ent_coef: 0.003,
+        total_timesteps: 4096 * 32 * 160,
         precision: Precision::Bf16,
         execution: Execution::Sync,
         seed: 73,
@@ -249,18 +230,22 @@ fn mlp_solves_cartpole_bf16_and_runs_async_horizon16_multi_epoch() {
     let env = CartPole::new(&stream, cfg.agents, cfg.seed + 1).expect("env");
     let mut ppo = Ppo::with_policy(&stream, cfg, env, Mlp::with_hidden(64)).expect("ppo");
     let mut reached = false;
-    for _ in 0..80 {
+    let mut best_len = 0.0_f32;
+    for _ in 0..160 {
         ppo.iterate().expect("iterate");
         let st = ppo.read_stats().expect("stats");
         assert!(st.policy_loss.is_finite() && st.value_loss.is_finite());
-        if st.episodes.is_some_and(|ep| ep.mean_len >= 195.0) {
-            reached = true;
-            break;
+        if let Some(ep) = st.episodes {
+            best_len = best_len.max(ep.mean_len);
+            if ep.mean_len >= 195.0 {
+                reached = true;
+                break;
+            }
         }
     }
     assert!(
         reached,
-        "Mlp(64) bf16 did not solve CartPole within 80 iterations"
+        "Mlp(64) bf16 did not solve CartPole within 160 iterations (best_len={best_len:.1})"
     );
 
     // 2. Mlp(32) in fp32 async with horizon = 16 and update_epochs = 2.

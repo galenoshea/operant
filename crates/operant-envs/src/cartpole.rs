@@ -4,18 +4,16 @@
 use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
-use cuda_async::cuda_graph::Scope;
-#[cfg(feature = "cuda")]
-use cuda_async::error::DeviceError;
-#[cfg(feature = "cuda")]
 use cutile::prelude::*;
 
 #[cfg(feature = "cuda")]
-use operant::env::{Env, ROW, StepIo};
+use operant::env::{Env, EnvSpec, ROW, Scope, StepIo, copy_tensor_2d};
+#[cfg(feature = "cuda")]
+use operant::kernels::generics;
 #[cfg(feature = "cuda")]
 use operant::rng::Xoshiro256PlusPlus;
 #[cfg(feature = "cuda")]
-use operant::{CudaStream, Error, GpuTensor, Result, map_cuda_err, tensor_from_host};
+use operant::{CudaStream, Error, GpuTensor, Result, tensor_from_host};
 
 /// GPU CartPole truncates episodes at this many steps.
 pub const CARTPOLE_MAX_STEPS: u32 = 200;
@@ -234,38 +232,17 @@ impl CartPole {
 
 #[cfg(feature = "cuda")]
 impl Env for CartPole {
-    fn obs_dim(&self) -> usize {
-        4
-    }
-
-    fn n_actions(&self) -> usize {
-        2
-    }
-
-    fn num_envs(&self) -> usize {
-        self.n
+    fn spec(&self) -> EnvSpec {
+        EnvSpec::new(self.n, 4, 2)
     }
 
     fn reset(&mut self, stream: &Arc<CudaStream>, io: &mut StepIo<'_>) -> Result<()> {
-        io.validate(self.n, ROW).map_err(map_cuda_err)?;
-        // SAFETY: `num_envs` is a multiple of `CBM`, and both `io.obs` and `init_obs` have shape `[num_envs, ROW]`.
-        let op = unsafe {
-            operant::kernels::copy_row((&mut *io.obs).partition([CBM, ROW]), &self.init_obs)
-        };
-        op.generics(vec!["f32".into(), CBM.to_string(), ROW.to_string()])
-            .sync_on(stream)
-            .map_err(map_cuda_err)?;
-        Ok(())
+        copy_tensor_2d(stream, io.obs, &self.init_obs)
     }
 
-    fn record_step(
-        &mut self,
-        scope: &Scope,
-        io: &mut StepIo<'_>,
-    ) -> core::result::Result<(), DeviceError> {
-        io.validate(self.n, ROW)?;
+    fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
         // SAFETY: `CartPole::from_state` enforces `num_envs % CBM == 0`, and `StepIo`
-        // tensors have matching leading dimension `num_envs` and padded width `ROW = 16`.
+        // tensors are validated by the trainer against `io.layout`.
         let op = unsafe {
             cartpole_kernels::cartpole_step(
                 (&mut self.state).partition([CBM, STATE_COLS]),
@@ -276,7 +253,7 @@ impl Env for CartPole {
                 io.actions,
             )
         };
-        scope.record(op.generics(vec![CBM.to_string()]))?;
+        scope.record(op.generics(generics![CBM]))?;
         Ok(())
     }
 }

@@ -6,3 +6,6 @@ rustflags = ["-C", "target-cpu=native"]
 
 [env]
 CUDA_TOOLKIT_PATH = { value = "/usr/local/cuda-13.5", force = false }
+# Avoid `-O0 -G` GPU kernels in dev/test profiles (~18x slower) while still allowing
+# `CUDA_RUST_DEBUG=full` from the shell when debugging device code.
+CUDA_RUST_DEBUG = { value = "none", force = false }

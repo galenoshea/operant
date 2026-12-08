@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -36,4 +36,6 @@ strip = "symbols"
 
 [profile.bench]
 inherits = "release"
-debug = true
+# Keep `debug = false`: `cutile-compiler` lowers `debug = true` into `tileiras -O0 -G`,
+# disabling GPU kernel optimizations (~18x slower benchmarks).
+debug = false

@@ -1,13 +1,12 @@
 //! GPU↔CPU physics parity and end-to-end PPO training verification for `LunarLander`.
-use cutile::prelude::{CudaGraph, DeviceOp};
-use operant::env::{Env, ROW, StepIo};
+use operant::env::{EnvHarness, ROW};
 use operant::policy::HostPolicy;
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::rng::Xoshiro256PlusPlus;
-use operant::{CudaContext, is_cuda_available, tensor_from_host, tensor_to_host, zeros};
+use operant::{CudaContext, is_cuda_available};
 use operant_envs::{
-    LUNAR_LANDER_ACTIONS, LUNAR_LANDER_OBS_DIM, LanderAction, LanderOutcome, LunarLander,
-    LunarLanderState, lunar_lander_step,
+    LUNAR_LANDER_OBS_DIM, LanderAction, LanderOutcome, LunarLander, LunarLanderState,
+    lunar_lander_step,
 };
 
 #[test]
@@ -20,33 +19,15 @@ fn gpu_and_cpu_lunar_lander_physics_match() {
     let ctx = CudaContext::new(0).expect("ctx");
     let stream = ctx.new_stream().expect("stream");
 
-    let mut env = LunarLander::new(&stream, N, SEED).expect("env");
-    let mut obs = zeros::<f32>(&stream, &[N, ROW]).expect("obs");
-    let mut rew = zeros::<f32>(&stream, &[N, 1]).expect("rew");
-    let mut term = zeros::<f32>(&stream, &[N, 1]).expect("term");
-    let mut trunc = zeros::<f32>(&stream, &[N, 1]).expect("trunc");
-    let mut mask = tensor_from_host(&stream, &vec![1.0_f32; N * ROW], &[N, ROW]).expect("mask");
-    let init_act = zeros::<f32>(&stream, &[N, 1]).expect("act");
-
-    {
-        let mut io = StepIo {
-            obs: &mut obs,
-            actions: &init_act,
-            rewards: &mut rew,
-            terminated: &mut term,
-            truncated: &mut trunc,
-            mask: &mut mask,
-            metrics: None,
-        };
-        env.reset(&stream, &mut io).expect("reset");
-    }
+    let env = LunarLander::new(&stream, N, SEED).expect("env");
+    let mut harness = EnvHarness::new(stream, env).expect("harness");
 
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(SEED);
     let mut cpu_states: Vec<LunarLanderState> =
         (0..N).map(|_| LunarLanderState::sample(&mut rng)).collect();
     let mut alive = [true; N];
 
-    let gpu_obs0 = tensor_to_host(&obs, &stream).expect("obs0");
+    let gpu_obs0 = harness.obs().expect("obs0");
     for (i, st) in cpu_states.iter().enumerate() {
         let co = st.obs();
         for k in 0..LUNAR_LANDER_OBS_DIM {
@@ -57,35 +38,9 @@ fn gpu_and_cpu_lunar_lander_physics_match() {
         }
     }
 
-    // Pre-allocate all action buffers before any graph capture so no async frees race with capture.
-    let act_vecs: Vec<Vec<f32>> = (0..40)
-        .map(|step| (0..N).map(|i| ((i + step) % 4) as f32).collect())
-        .collect();
-    let act_bufs: Vec<_> = act_vecs
-        .iter()
-        .map(|v| tensor_from_host(&stream, v, &[N, 1]).expect("act_d"))
-        .collect();
-    stream.synchronize().expect("sync init");
-
-    for (step, (act_vec, act_d)) in act_vecs.iter().zip(&act_bufs).enumerate() {
-        let graph = CudaGraph::scope(&stream, |scope| {
-            let mut io = StepIo {
-                obs: &mut obs,
-                actions: act_d,
-                rewards: &mut rew,
-                terminated: &mut term,
-                truncated: &mut trunc,
-                mask: &mut mask,
-                metrics: None,
-            };
-            env.record_step(scope, &mut io)
-        })
-        .expect("capture");
-        graph.launch().sync_on(&stream).expect("launch");
-
-        let g_obs = tensor_to_host(&obs, &stream).expect("g_obs");
-        let g_rew = tensor_to_host(&rew, &stream).expect("g_rew");
-        let g_term = tensor_to_host(&term, &stream).expect("g_term");
+    for step in 0..40 {
+        let act_vec: Vec<f32> = (0..N).map(|i| ((i + step) % 4) as f32).collect();
+        let snap = harness.step(&act_vec).expect("step");
 
         for i in 0..N {
             if !alive[i] {
@@ -96,30 +51,32 @@ fn gpu_and_cpu_lunar_lander_physics_match() {
             cpu_states[i] = next;
 
             assert!(
-                (g_rew[i] - r).abs() < 5e-3,
+                (snap.rewards[i] - r).abs() < 5e-3,
                 "step {step} slot {i} rew mismatch: gpu={} cpu={}",
-                g_rew[i],
+                snap.rewards[i],
                 r
             );
             let cpu_term = matches!(outcome, LanderOutcome::Landed | LanderOutcome::Crashed);
             assert_eq!(
-                g_term[i] > 0.5,
+                snap.terminated[i] > 0.5,
                 cpu_term,
                 "step {step} slot {i} term mismatch: gpu={} outcome={outcome:?}",
-                g_term[i]
+                snap.terminated[i]
             );
             if cpu_term || outcome == LanderOutcome::TimedOut {
                 alive[i] = false;
             } else {
                 let co = next.obs();
+                let go = snap.obs_row(i);
                 for k in 0..LUNAR_LANDER_OBS_DIM {
                     assert!(
-                        (g_obs[i * ROW + k] - co[k]).abs() < 2e-4,
+                        (go[k] - co[k]).abs() < 2e-4,
                         "step {step} slot {i} obs[{k}] mismatch: gpu={} cpu={}",
-                        g_obs[i * ROW + k],
+                        go[k],
                         co[k]
                     );
                 }
+                assert!(snap.obs_padding(i).iter().all(|&v| v == 0.0));
             }
         }
     }
@@ -151,6 +108,7 @@ fn ppo_learns_lunar_lander_and_lands_on_cpu_host_policy() {
     let mut ppo = Ppo::new(&stream, cfg, env).expect("ppo");
 
     let mut best_return = f32::NEG_INFINITY;
+    let mut solved_streak = 0u32;
     for it in 0..200 {
         ppo.iterate().expect("iterate");
         let st = ppo.read_stats().expect("stats");
@@ -166,8 +124,13 @@ fn ppo_learns_lunar_lander_and_lands_on_cpu_host_policy() {
                     st.entropy
                 );
             }
-            if ep.mean_return >= 18.0 {
-                break;
+            if ep.mean_return >= 18.0 && ep.count >= 500 {
+                solved_streak += 1;
+                if solved_streak >= 3 {
+                    break;
+                }
+            } else {
+                solved_streak = 0;
             }
         }
     }
@@ -177,7 +140,7 @@ fn ppo_learns_lunar_lander_and_lands_on_cpu_host_policy() {
     );
 
     // Export trained weights and evaluate 50 greedy landings on CPU via HostPolicy!
-    let weights = ppo.policy_weights().expect("weights");
+    let weights = ppo.policy_weights(0).expect("weights");
     let mut policy = HostPolicy::new(weights);
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(999);
     let mut landings = 0usize;
@@ -187,13 +150,8 @@ fn ppo_learns_lunar_lander_and_lands_on_cpu_host_policy() {
         let mut reset_hidden = true;
         let mut ep_ret = 0.0_f32;
         loop {
-            let (logits, _) = policy.forward_slice(&st.obs(), LUNAR_LANDER_ACTIONS, reset_hidden);
+            let best_a = policy.act_greedy(&st.obs(), reset_hidden);
             reset_hidden = false;
-            let best_a = logits
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map_or(0, |(i, _)| i as u32);
             let (next, r, outcome) = lunar_lander_step(st, LanderAction::from_u32(best_a));
             st = next;
             ep_ret += r;

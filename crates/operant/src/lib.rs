@@ -4,8 +4,25 @@
 //! - With the default `cuda` feature enabled, every GPU kernel runs in pure Rust JIT-compiled by cuTile (`bf16`/`f32`
 //!   Tensor Core `mma`, recompute-fused MinGRU / MLP forward/backward, vectorized GAE/PPO, parallel Muon).
 //! - With `default-features = false`, the crate exposes pure-CPU [`policy::HostPolicy`], [`policy::PolicyWeights`],
-//!   and [`rng`] with **zero CUDA dependencies**, so trained checkpoints can run natively on macOS,
-//!   Windows, or non-CUDA Linux machines.
+//!   [`policy::PolicySet`], and [`rng`] with **zero CUDA dependencies**, so trained checkpoints run natively on
+//!   macOS, Windows, or non-CUDA Linux machines.
+//!
+//! ## Core Mental Model
+//!
+//! ```text
+//! Env (one batched GPU simulation, N slots)
+//!  └─ spec() -> EnvSpec: N slots · obs_dim · n_actions · masks · metrics · tags · roles
+//!
+//! Ppo::with_policy(stream, cfg, env, Mlp::default())          // one shared policy
+//! Ppo::builder(stream, cfg, env)                              // multi-role / self-play
+//!    .policy("DEFENDER", MinGru::with_hidden(64))             // independent policy
+//!    .policy(["HUNTER", "CLOSER"], MinGru::with_hidden(64))   // shared policy across roles
+//!    .frozen("OLD", PolicyWeights::load(path)?)               // frozen league opponent
+//!    .build()?
+//! ```
+//!
+//! See `operant-envs/examples/quickstart.rs` for a complete custom cuTile environment from
+//! `EnvHarness` → `Session::train_env` → saved `.policy` → CPU `HostPolicy`.
 
 #[cfg(feature = "cuda")]
 pub mod env;
@@ -16,12 +33,16 @@ pub mod policy;
 #[cfg(feature = "cuda")]
 pub mod ppo;
 pub mod rng;
+#[cfg(feature = "cuda")]
+pub mod runner;
 
 #[cfg(feature = "cuda")]
 use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
 pub use cuda_core::{Context as CudaContext, Stream as CudaStream};
+#[cfg(feature = "cuda")]
+pub use cutile;
 #[cfg(feature = "cuda")]
 pub use cutile::jit_cache;
 #[cfg(feature = "cuda")]
@@ -32,43 +53,107 @@ pub use cutile::tensor::Tensor as GpuTensor;
 #[cfg(feature = "cuda")]
 use cutile::prelude::*;
 
+/// Convenient re-exports for building environments, policies, and trainers on Operant.
+pub mod prelude {
+    pub use crate::metrics::{
+        EpisodeStats, MetricAgg, MetricSpec, MetricValue, PpoStats, SlotTag, TagAxisStats,
+        TagGroupStats,
+    };
+    pub use crate::policy::{HostPolicy, ModelKind, PolicySet, PolicyWeights};
+    pub use crate::rng::Xoshiro256PlusPlus;
+    pub use crate::{Error, Result};
+
+    #[cfg(feature = "cuda")]
+    pub use crate::cutile::prelude::{
+        DeviceOp, IntoPartition, Partition, PartitionMut, PartitionOp, TileKernel,
+    };
+    #[cfg(feature = "cuda")]
+    pub use crate::env::{
+        DeviceError, Env, EnvHarness, EnvLayout, EnvSpec, ROW, RoleRange, Scope, SlotGrid, StepIo,
+        StepSnapshot, copy_tensor_2d,
+    };
+    #[cfg(feature = "cuda")]
+    pub use crate::policy::{MinGru, Mlp, Policy};
+    #[cfg(feature = "cuda")]
+    pub use crate::ppo::{Execution, Ppo, PpoBuilder, PpoConfig, Precision, RoleSelector};
+    #[cfg(feature = "cuda")]
+    pub use crate::runner::{
+        BudgetRounding, RunControl, RunSummary, RunnerConfig, SampleCadence, StopReason, run_ppo,
+    };
+    #[cfg(feature = "cuda")]
+    pub use crate::{
+        CudaContext, CudaGraph, CudaStream, GpuTensor, enable_jit_cache, generics,
+        is_cuda_available, tensor_from_host, tensor_to_host, zeros,
+    };
+}
+
+/// Builds the `Vec<String>` generic-argument list expected by cuTile kernel launchers.
+///
+/// Accepts any mix of `usize`, `i32`, `&str`, and `bool` expressions, e.g.
+/// `generics![A::TILE_NAME, A::TF32, BM, H, true]`.
+#[macro_export]
+macro_rules! generics {
+    ($($x:expr),* $(,)?) => {
+        vec![$(::std::string::ToString::to_string(&$x)),*]
+    };
+}
+
 /// Errors returned by the trainer, envs, reporters and helpers.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Error {
     /// A CUDA driver, allocation, JIT-compile or graph operation failed.
-    Cuda(String),
+    #[cfg(feature = "cuda")]
+    Device(cuda_async::error::DeviceError),
     /// Invalid configuration, shape or input.
     Config(String),
     /// A filesystem or stream I/O operation failed.
-    Io(String),
+    Io(std::io::Error),
 }
 
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Cuda(m) => write!(f, "CUDA error: {m}"),
+            #[cfg(feature = "cuda")]
+            Self::Device(e) => write!(f, "CUDA error: {e}"),
             Self::Config(m) => write!(f, "invalid config: {m}"),
-            Self::Io(m) => write!(f, "I/O error: {m}"),
+            Self::Io(e) => write!(f, "I/O error: {e}"),
         }
     }
 }
 
 impl From<std::io::Error> for Error {
     fn from(err: std::io::Error) -> Self {
-        Self::Io(err.to_string())
+        Self::Io(err)
     }
 }
 
-impl core::error::Error for Error {}
+#[cfg(feature = "cuda")]
+impl From<cuda_async::error::DeviceError> for Error {
+    fn from(err: cuda_async::error::DeviceError) -> Self {
+        Self::Device(err)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl From<cuda_core::DriverError> for Error {
+    fn from(err: cuda_core::DriverError) -> Self {
+        Self::Device(cuda_async::error::DeviceError::Driver(err))
+    }
+}
+
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Device(e) => Some(e),
+            Self::Io(e) => Some(e),
+            Self::Config(_) => None,
+        }
+    }
+}
 
 /// Result alias using [`Error`].
 pub type Result<T> = core::result::Result<T, Error>;
-
-/// Maps a `cuda_core` / `cutile` error into [`Error::Cuda`].
-#[cfg(feature = "cuda")]
-pub fn map_cuda_err(err: impl core::fmt::Display) -> Error {
-    Error::Cuda(err.to_string())
-}
 
 /// Returns `true` if a CUDA device is available.
 #[cfg(feature = "cuda")]
@@ -95,9 +180,7 @@ pub fn zeros<T: cuda_core::DType + cuda_core::DeviceCopy>(
     stream: &Arc<CudaStream>,
     shape: &[usize],
 ) -> Result<GpuTensor<T>> {
-    cutile::api::zeros::<T>(shape)
-        .sync_on(stream)
-        .map_err(map_cuda_err)
+    Ok(cutile::api::zeros::<T>(shape).sync_on(stream)?)
 }
 
 /// Copies a device tensor back to the host on `stream` without consuming it.
@@ -106,11 +189,7 @@ pub fn tensor_to_host<T: cuda_core::DType>(
     tensor: &GpuTensor<T>,
     stream: &Arc<CudaStream>,
 ) -> Result<Vec<T>> {
-    tensor
-        .dup()
-        .to_host_vec()
-        .sync_on(stream)
-        .map_err(map_cuda_err)
+    Ok(tensor.dup().to_host_vec().sync_on(stream)?)
 }
 
 /// Uploads a host slice into a device tensor of the given `shape` on `stream`.
@@ -138,7 +217,7 @@ pub fn tensor_from_host<T: cuda_core::DType + cuda_core::DeviceCopy>(
             data.len()
         )));
     }
-    let buf = cuda_core::DeviceBuffer::from_host(stream, data).map_err(map_cuda_err)?;
+    let buf = cuda_core::DeviceBuffer::from_host(stream, data)?;
     Ok(GpuTensor::from_buffer(
         buf,
         shape.iter().map(|&d| d as i32).collect(),

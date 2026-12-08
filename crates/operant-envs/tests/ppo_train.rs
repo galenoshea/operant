@@ -42,14 +42,15 @@ fn assert_sync_solves_cartpole(precision: Precision) {
     );
 
     // Unpacked `w_all` weights must drive the host policy to solve CartPole greedily.
-    let weights = ppo.policy_weights().expect("policy_weights");
+    let weights = ppo.policy_weights(0).expect("policy_weights");
     let mut policy = HostPolicy::new(weights);
     let mut state = [0.01_f32, -0.01, 0.02, -0.02];
+    let mut logits = [0.0_f32; 2];
     let mut steps = 0_u32;
     for _ in 0..200 {
-        let out = policy.forward(state, false);
-        assert!(out.value.is_finite());
-        let action = u32::from(out.logits[1] > out.logits[0]);
+        let val = policy.forward_into(&state, &mut logits, false);
+        assert!(val.is_finite());
+        let action = u32::from(logits[1] > logits[0]);
         let (next, term) = cartpole_step(state, action);
         steps += 1;
         if term {

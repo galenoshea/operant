@@ -7,9 +7,8 @@
 <p align="center"><strong>GPU-resident reinforcement learning in Rust.</strong></p>
 
 <p align="center">
-  <a href="https://crates.io/crates/operant">crates.io</a> ·
-  <a href="https://docs.rs/operant">docs.rs</a> ·
   <a href="#quickstart">Quickstart</a> ·
+  <a href="#using-as-a-dependency">Install</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="docs/USAGE.md">Usage guide</a>
@@ -21,12 +20,12 @@ captured CUDA graphs. The trainer pairs PPO and Muon with pluggable policies
 Rust and compiled with the
 [NVIDIA CUDA Rust stack](https://github.com/NVIDIA/cuda-rust).
 
-`v0.4.0-alpha.3` is in active development. The project's longer-term scope
+`v0.4.0-alpha.4` is in active development. The project's longer-term scope
 includes agentic training and high-throughput inference.
 
 ## Quickstart
 
-Operant requires an NVIDIA Ampere GPU or newer (`sm_80+`) and CUDA Toolkit
+CUDA training requires an NVIDIA Ampere GPU or newer (`sm_80+`) and CUDA Toolkit
 13.5 or later. The repo pins stable Rust 1.100.1 and defaults
 `CUDA_TOOLKIT_PATH` to `/usr/local/cuda-13.5`. Set that variable if your
 toolkit is installed elsewhere. [Rust toolchain](rust-toolchain.toml) · [Cargo config](.cargo/config.toml)
@@ -35,7 +34,7 @@ Run both commands from the repository root.
 
 ```sh
 cargo train
-cargo run --release -p operant-envs --example watch
+cargo run --release -p operant-envs --no-default-features --example watch
 ```
 
 `cargo train` opens a live terminal dashboard and saves a policy to
@@ -47,26 +46,58 @@ The `watch` example loads that checkpoint and runs the policy on the CPU in a
 The [usage guide](docs/USAGE.md) covers training options, JSONL metrics, custom
 checkpoints, and embedding the trainer in a Rust application.
 
+## Using as a dependency
+
+Operant is not yet published for `v0.4.0`; depend on it directly from Git (Operant re-exports `cutile`, so one dependency is enough for custom GPU environments):
+
+```toml
+[dependencies]
+operant = { git = "https://github.com/galenoshea/operant" }
+operant-monitor = { git = "https://github.com/galenoshea/operant", features = ["cuda"] }
+```
+
+For CPU-only deployment / inference (`HostPolicy`, zero external dependencies):
+
+```toml
+[dependencies]
+operant = { git = "https://github.com/galenoshea/operant", default-features = false }
+```
+
+> **Tip for downstream repos:** In `dev`/`test` profiles (`debug = true`), `cutile-compiler` defaults to `-O0` device debug kernels unless `CUDA_RUST_DEBUG=none` is set. Add `CUDA_RUST_DEBUG = { value = "none", force = false }` under `[env]` in your `.cargo/config.toml` (or run with `--release`) for full GPU speed in tests and debug builds.
+The [custom environment example](crates/operant-envs/examples/quickstart.rs)
+shows a complete path from validating a cuTile environment to training and
+loading the resulting policy on the CPU.
+
 ## How it works
 
 - **GPU environment and learner.** CartPole physics, action sampling, generalized
   advantage estimation (GAE), PPO, and Muon all run on the GPU in JIT-compiled
-  cuTile kernels. [Environment](crates/operant/src/env.rs) · [Kernels](crates/operant/src/kernels.rs)
+  cuTile kernels. [Environment](crates/operant/src/env/mod.rs) · [Kernels](crates/operant/src/kernels/mod.rs)
 - **CUDA Graph execution.** Replay the training pipeline with preallocated
   buffers. Run strict on-policy training in one graph or overlap a
   double-buffered rollout with the learner on a second CUDA stream.
   Tensor Core paths support native `bf16` and `f32` storage with TF32 matrix
-  multiplication. [Trainer](crates/operant/src/ppo.rs)
+  multiplication. [Trainer](crates/operant/src/ppo/mod.rs)
 - **Extensible and reproducible.** Implement `Env` for custom environments
   (`1..=128` observations, `2..=15` discrete actions, dynamic action masking)
   and pick `MinGru`, `Mlp`, or a custom `Policy` via `Ppo::with_policy`.
   Training takes an explicit seed, and exported weights load into `HostPolicy`
-  for CPU inference. [Custom environments](docs/USAGE.md#4-writing-a-custom-environment-env) · [Policies](docs/USAGE.md#5-choosing-or-writing-a-policy-policy)
+  for CPU inference. [Custom environments](docs/USAGE.md#4-writing--testing-a-custom-environment-env) · [Policies](docs/USAGE.md#5-choosing-or-writing-a-policy-policy)
 
 ## Benchmarks
 
-Recorded on an NVIDIA RTX 3090 with CartPole. The comparison uses PufferLib
-5.0's recurrent MinGRU and Muon recipe, with a rollout horizon of 32 and
+Run the current throughput benchmarks from the workspace root. The harness
+warms up before timing and exercises CartPole, Lunar Lander, and stats
+readback. Pass a substring to select cases.
+
+```sh
+cargo bench -p operant-envs --bench throughput
+cargo bench -p operant-envs --bench throughput -- cartpole
+```
+
+The historical comparison below was recorded on an NVIDIA RTX 3090 with
+CartPole. It uses PufferLib 5.0's recurrent MinGRU and Muon recipe,
+with a rollout horizon of 32 and
 16,384 rows per minibatch. Throughput is the median of three seeds in
 environment steps per second (SPS). Solve times show the range across seeds
 to reach a mean episode length of 195 steps, excluding JIT and graph setup.
@@ -86,8 +117,8 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 
 The workspace is split into three crates:
 - [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, `HostPolicy`, and raw `PpoStats`/`MetricSpec`/`SlotTag` contracts
-- [`crates/operant-monitor/`](crates/operant-monitor/) — complete observability: live interactive `ratatui` dashboard (optional `tui` feature), `ConsoleReporter`, live `JsonlWriter`, and offline interactive SVG `HtmlReport`
-- [`crates/operant-envs/`](crates/operant-envs/) — reference GPU + CPU environments (`CartPole`, `LunarLander`) and terminal examples
+- [`crates/operant-monitor/`](crates/operant-monitor/) — terminal & log observability: live interactive `ratatui` dashboard (optional `tui` feature), `ConsoleReporter`, live `JsonlWriter`, and `Session`
+- [`crates/operant-envs/`](crates/operant-envs/) — reference GPU + CPU environments (`CartPole`, `LunarLander`), throughput benchmark (`cargo bench`), and terminal examples
 
 Run the workspace checks from the repository root.
 
@@ -100,5 +131,4 @@ cargo doc --workspace --no-deps
 
 ## License
 
-Operant is available under either the MIT license or the Apache License 2.0,
-at your option. [MIT](https://opensource.org/licenses/MIT) · [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)
+Operant is dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.
