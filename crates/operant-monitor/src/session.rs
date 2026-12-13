@@ -533,6 +533,11 @@ mod cuda_session {
             ctx_ui.status(self.compile_msg);
             let t_setup = Instant::now();
             let mut ppo = build_ppo(&build_ctx)?;
+            let cfg = ppo.config();
+            #[cfg(feature = "tui")]
+            if let Some(ui) = tui {
+                ui.set_total_steps(cfg.total_timesteps);
+            }
             ctx_ui.ready(&gpu_name, t_setup.elapsed().as_secs_f64());
 
             for note in self.startup_notes {

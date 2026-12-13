@@ -1,5 +1,7 @@
 //! Reusable GPU test harness for validating custom [`Env`] implementations.
 
+mod check;
+
 use std::sync::Arc;
 
 use cutile::prelude::*;
@@ -285,6 +287,16 @@ impl<E: Env> EnvHarness<E> {
         if self.layout.continuous_dims != 0 && actions.iter().any(|a| !(-1.0..=1.0).contains(a)) {
             return Err(Error::Config(
                 "continuous actions must be in [-1, 1]".into(),
+            ));
+        }
+        if self.layout.continuous_dims == 0
+            && self.layout.action_branches.is_empty()
+            && actions.iter().any(|action| {
+                action.fract() != 0.0 || !(0.0..self.layout.n_actions as f32).contains(action)
+            })
+        {
+            return Err(Error::Config(
+                "discrete action index outside its action space".into(),
             ));
         }
         let branches = self.layout.action_branches;

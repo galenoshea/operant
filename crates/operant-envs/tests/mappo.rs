@@ -380,8 +380,14 @@ fn delayed_evaluation_saves_the_winning_snapshot_and_coalesces_pending_work() {
         .train_ppo_with(
             cfg,
             |ctx| {
+                let effective = PpoConfig {
+                    horizon: 32,
+                    total_timesteps: 512 * 32 * 3,
+                    ..cfg
+                }
+                .with_minibatch_agents(256);
                 let env = CooperativeSwitches::new(&ctx.stream, cfg.agents / 2, true)?;
-                Ppo::builder(&ctx.stream, cfg, env)
+                Ppo::builder(&ctx.stream, effective, env)
                     .policy_per_role(Mlp::default())
                     .build()
             },
@@ -451,6 +457,11 @@ fn delayed_evaluation_saves_the_winning_snapshot_and_coalesces_pending_work() {
         .find(|event| event["event"] == "evaluation" && event["iter"] == 1)
         .unwrap();
     assert_eq!(evaluation["data"]["max_steps"], 1);
+    assert_eq!(evaluation["total_steps"], 512 * 32);
+    assert_eq!(manifest["ppo"]["horizon"], 32);
+    assert_eq!(manifest["runner_target_steps"], 512 * 32 * 3);
+    assert_eq!(result.summary.completed_iters, 3);
+    assert_eq!(result.summary.total_steps, 512 * 32 * 3);
     let checkpoint = run_dir.join(evaluation["data"]["checkpoint"].as_str().unwrap());
     let weights = PolicySet::load_labeled(&checkpoint, &labels, &[])
         .unwrap()

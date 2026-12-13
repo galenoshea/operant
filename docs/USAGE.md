@@ -200,6 +200,10 @@ Run `cargo run --release -p operant-envs --example multi_discrete` to train an M
 
 `StepIo::actions` contains one zero-based index per branch, followed by zero padding to `io.layout.action_stride()`. If you enable `.masked()`, concatenate the masks for each branch in one `StepIo::mask` row and keep a legal choice in every branch. PPO uses the joint action probability for its clipping ratio. Multi-discrete checkpoints use format `v6`, including any centralized critic, and `HostPolicy::act_multi_discrete_into` fills a caller-provided buffer with one greedy choice per branch. For masked CPU inference, use `forward_into` to retrieve the packed logits and apply each branch's mask. The action histogram is available for scalar discrete actions. Custom actors must opt in with `Policy::supports_multi_discrete_actions`.
 
+Custom `Session::train_ppo` factories may return a trainer with adjusted settings.
+The returned trainer's resolved configuration controls its iteration budget,
+evaluation step identifiers and run manifest.
+
 ### Custom orchestration: `operant::runner::run_ppo`
 
 When you own your own CUDA stream, logging, or outer loop, drive `Ppo` directly with `run_ppo`:
@@ -323,6 +327,34 @@ multiple roles, load it explicitly with `PolicyWeights::load`.
 ## 4. Writing & Testing a Custom Environment (`Env`)
 
 Any environment implementing [`operant::env::Env`](../crates/operant/src/env/mod.rs) plugs directly into `Ppo` and `Session` with zero changes to the learner or CUDA graph pipeline.
+
+### Seeded environment checks
+
+Use `EnvHarness::check_seeded(action_seed, steps, verify)` before training.
+It checks initial actor and critic observations, then samples legal actions and
+checks every slot's finite observations, zero padding, rewards, metrics, binary
+termination flags and masks. Declared reward coefficients are compared with the
+composed reward. On a timeout it checks the final successor observation. Errors
+include the action seed, step, slot, role, field, column and offending value.
+A fully masked branch uses action zero, matching GPU sampling.
+
+Construct the simulator with an explicit seed before constructing the harness.
+The action seed controls only the checker's actions. Choose a step count that
+crosses episode boundaries. The `verify(step, actions, snapshot)` callback can
+advance a CPU simulator with the same actions and compare outputs with explicit
+absolute and relative tolerances, including the final successor and reset state.
+For deterministic simulators, replay those actions through a second harness
+constructed with the same simulator seed and compare its snapshots. The callback
+returns an Operant `Result`; reference errors gain seed and step context.
+
+Run the custom Glider example's CPU comparison across two episode boundaries
+without training.
+
+```sh
+cargo run --release -p operant-envs --example quickstart -- --check-env
+```
+
+Diagnostic copies and synchronization run only through the harness.
 
 ### Contract & tensor layout
 

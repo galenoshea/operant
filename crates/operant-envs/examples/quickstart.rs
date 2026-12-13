@@ -3,6 +3,7 @@
 //!
 //! Run with: `cargo run --release -p operant-envs --example quickstart -- [--no-tui]`
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -163,13 +164,47 @@ fn main() -> Result<()> {
     let use_tui = !std::env::args().any(|a| a == "--no-tui");
     let save_path = Path::new("checkpoints/glider.policy");
 
-    // 1. Validate custom env layout, padding, and MetricSpec::reward combination with `EnvHarness`.
+    // 1. Check all slots against independent CPU dynamics, including two episode resets.
     {
         let stream = CudaContext::new(0)?.new_stream()?;
         let mut harness = EnvHarness::new(stream.clone(), GliderEnv::new(&stream, 32)?)?;
-        let snap = harness.step(&[2.0; 32])?;
-        assert!(snap.obs_padding(0).iter().all(|&v| v == 0.0));
-        assert!(snap.rewards[0] < 0.0 && snap.rewards[0].is_finite());
+        let mut states: Vec<_> = (0..32)
+            .map(|slot| (if slot % 2 == 1 { 0.8_f32 } else { -0.8 }, 0.0_f32))
+            .collect();
+        harness.check_seeded(73, const { NonZeroUsize::new(EP_STEPS * 2).unwrap() }, |step, actions, snapshot| {
+            for (slot, ((pos, vel), action)) in states.iter_mut().zip(actions).enumerate() {
+                *vel = *vel * 0.85 + (*action - 1.0) * 0.25;
+                *pos += *vel * 0.20;
+                let reward = -pos.abs() - 0.15 * vel.abs();
+                let done = step.is_multiple_of(EP_STEPS);
+                let error = |field: &str| Error::Config(format!(
+                    "slot={slot} role=shared field={field} CPU/GPU mismatch (tolerance 0.00002)"
+                ));
+                if (snapshot.rewards[slot] - reward).abs() > 2e-5
+                    || snapshot.truncated[slot] != f32::from(done)
+                    || snapshot.terminated[slot] != 0.0 {
+                    return Err(error("reward_or_boundary"));
+                }
+                if done {
+                    let final_obs = snapshot.final_obs.as_ref().ok_or_else(|| error("final_obs"))?;
+                    if (final_obs[slot * ROW] - *pos).abs() > 2e-5
+                        || (final_obs[slot * ROW + 1] - *vel).abs() > 2e-5 {
+                        return Err(error("final_obs"));
+                    }
+                    *pos = if slot % 2 == 1 { 0.8 } else { -0.8 };
+                    *vel = 0.0;
+                }
+                if snapshot.obs_row(slot).iter().zip([*pos, *vel])
+                    .any(|(actual, expected)| (actual - expected).abs() > 2e-5) {
+                    return Err(error("obs"));
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if std::env::args().any(|arg| arg == "--check-env") {
+        println!("Glider environment checks passed.");
+        return Ok(());
     }
 
     // 2. Train with `Session::train` (`Mlp::default()`); swap models via `.policy(MinGru::with_hidden(64))`.

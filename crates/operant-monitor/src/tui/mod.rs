@@ -70,9 +70,14 @@ impl TuiConfig {
 #[derive(Debug)]
 enum UiMsg {
     Status(String),
-    Ready { gpu: String, setup_secs: f64 },
+    Ready {
+        gpu: String,
+        setup_secs: f64,
+    },
     Note(String),
     Stats(Box<PpoStats>),
+    #[cfg(feature = "cuda")]
+    Budget(u64),
     Done,
     Error(String),
 }
@@ -114,6 +119,13 @@ impl TuiContext {
             ContextMode::Headless { .. } => {
                 eprintln!("Ready on {gpu} in {setup_secs:.2}s");
             }
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn set_total_steps(&self, steps: u64) {
+        if let ContextMode::Interactive { tx, .. } = &self.mode {
+            let _ = tx.send(UiMsg::Budget(steps));
         }
     }
 
@@ -249,6 +261,8 @@ where
                 match msg {
                     UiMsg::Status(s) => dash.set_status(s),
                     UiMsg::Ready { gpu, setup_secs } => dash.mark_ready(gpu, setup_secs),
+                    #[cfg(feature = "cuda")]
+                    UiMsg::Budget(steps) => dash.total_steps = Some(steps),
                     UiMsg::Note(n) => dash.push_note(n),
                     UiMsg::Stats(st) => dash.apply_stats(*st),
                     UiMsg::Done => dash.mark_done(),
