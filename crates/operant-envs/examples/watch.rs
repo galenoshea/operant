@@ -6,6 +6,8 @@
 //! CartPole with exactly the dynamics the GPU trained on. `q` / `Esc` / `Ctrl-C` quits.
 
 use std::error::Error;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -17,14 +19,34 @@ use ratatui::style::Color;
 use ratatui::widgets::canvas::{Canvas, Line, Rectangle};
 use ratatui::widgets::{Block, BorderType};
 
-const USAGE: &str = "Usage: watch [checkpoint] [--seed N]";
+const USAGE: &str = "Usage: watch [checkpoint] [--seed N] | watch --replay PATH";
+
+fn replay_state(line: &str) -> io::Result<(u32, [f32; 4])> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid CartPole replay frame");
+    let mut fields = line.split('\t').skip(1);
+    let tick = fields
+        .next()
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(invalid)?;
+    let mut state = [0.0; 4];
+    for value in &mut state {
+        *value = fields
+            .next()
+            .and_then(|field| field.parse::<f32>().ok())
+            .filter(|value| value.is_finite())
+            .ok_or_else(invalid)?;
+    }
+    Ok((tick, state))
+}
 
 fn main() -> Result<(), Box<dyn Error>> {
     let (mut checkpoint, mut seed) = (PathBuf::from("checkpoints/cartpole.policy"), 777_u64);
     let mut args = std::env::args().skip(1);
+    let mut replay_path = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--seed" => seed = args.next().ok_or(USAGE)?.parse()?,
+            "--replay" => replay_path = Some(args.next().ok_or(USAGE)?),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -33,20 +55,50 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => return Err(USAGE.into()),
         }
     }
-    let weights = PolicyWeights::load(&checkpoint).map_err(|e| {
-        format!(
-            "{e}\nTrain one first with `cargo train` (it saves to checkpoints/cartpole.policy)."
-        )
-    })?;
-
-    let mut policy = HostPolicy::new(weights);
+    let mut replay = if let Some(path) = replay_path {
+        let mut lines = BufReader::new(File::open(path)?).lines();
+        if lines.next().transpose()?.as_deref() != Some("operant-replay-v1 cartpole") {
+            return Err("expected a CartPole replay from the evaluate example".into());
+        }
+        Some(lines)
+    } else {
+        None
+    };
+    let mut policy = if replay.is_none() {
+        let weights = PolicyWeights::load(&checkpoint).map_err(|e| {
+            format!(
+                "{e}\nTrain one first with `cargo train` (it saves to checkpoints/cartpole.policy)."
+            )
+        })?;
+        Some(HostPolicy::new(weights))
+    } else {
+        None
+    };
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
     let mut reset = || core::array::from_fn(|_| rng.uniform_f32(-0.04, 0.04));
     // The GPU policy resets its recurrent state whenever the episode ends (terminal or time limit).
     let (mut state, mut tick, mut episode, mut reset_h) = (reset(), 0, 1, false);
 
+    let mut replay_started = false;
     let mut terminal = ratatui::try_init()?;
     let result = loop {
+        if let Some(lines) = &mut replay {
+            match lines
+                .next()
+                .map(|line| line.and_then(|line| replay_state(&line)))
+            {
+                Some(Ok((step, observation))) => {
+                    if step == 1 && replay_started {
+                        episode += 1;
+                    }
+                    replay_started = true;
+                    tick = step;
+                    state = observation;
+                }
+                Some(Err(err)) => break Err(err),
+                None => break Ok(()),
+            }
+        }
         let title =
             format!(" CartPole · episode {episode} · step {tick}/{CARTPOLE_MAX_STEPS} · q quit ");
         let (x, theta) = (f64::from(state[0]), f64::from(state[2]));
@@ -82,7 +134,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             Err(e) => break Err(e),
             _ => {}
         }
-        let (next, terminated) = cartpole_step(state, policy.act_greedy(&state, reset_h));
+        let Some(policy) = &mut policy else {
+            continue;
+        };
+        let action = match policy.try_act_greedy(&state, reset_h) {
+            Ok(action) => action,
+            Err(error) => break Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, error)),
+        };
+        let (next, terminated) = cartpole_step(state, action);
         tick += 1;
         let done = terminated || tick >= CARTPOLE_MAX_STEPS;
         reset_h = done;

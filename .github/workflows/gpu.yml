@@ -1,0 +1,46 @@
+name: GPU verification
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gpu:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: [self-hosted, linux, x64, operant-cuda]
+    timeout-minutes: 35
+    env:
+      OPERANT_REQUIRE_GPU: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Record test revision and toolchain
+        run: |
+          git rev-parse HEAD
+          nvidia-smi
+          "${CUDA_TOOLKIT_PATH:-/usr/local/cuda-13.5}/bin/nvcc" --version
+          rustc --version --verbose
+      - name: Check that hidden CUDA hardware fails the smoke test
+        shell: bash
+        run: |
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          if CUDA_VISIBLE_DEVICES='' cargo test --locked -p operant --test ppo_seq_grad \
+            gae_handles_ordinary_terminal_truncated_and_horizon_boundaries -- --exact --nocapture >"$log" 2>&1; then
+            cat "$log"
+            exit 1
+          fi
+          cat "$log"
+          [[ $(<"$log") == *'CUDA device unavailable (OPERANT_REQUIRE_GPU=1)'* ]]
+      - name: Run GPU smoke test
+        run: >-
+          cargo test --locked -p operant --test ppo_seq_grad
+          gae_handles_ordinary_terminal_truncated_and_horizon_boundaries -- --exact --nocapture
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo check --locked -p operant-monitor --no-default-features --features cuda
+      - run: cargo test --locked --workspace --all-targets
+      - run: cargo doc --locked --workspace --no-deps
+      - run: cargo test --locked --workspace --doc

@@ -1,0 +1,35 @@
+name: CPU verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+      - run: cargo test --locked --workspace --all-targets --no-default-features
+      - run: cargo test --locked --workspace --doc --no-default-features
+      - run: cargo doc --locked --workspace --no-default-features --no-deps
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+      - name: Verify dependency-free host inference
+        run: |
+          tree=$(cargo tree --locked -p operant --no-default-features --edges normal,build)
+          echo "$tree"
+          [[ "$tree" == operant\ v* && "$tree" != *$'\n'* ]]

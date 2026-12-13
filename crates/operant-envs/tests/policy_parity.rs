@@ -1,7 +1,10 @@
 //! The host-side policy + CartPole used for watching trained agents must reproduce the GPU rollout exactly.
+#[path = "support/cuda.rs"]
+mod cuda;
+
+use operant::CudaContext;
 use operant::policy::HostPolicy;
 use operant::ppo::{Ppo, PpoConfig};
-use operant::{CudaContext, is_cuda_available};
 use operant_envs::{CartPole, cartpole_step};
 
 const T: usize = 32;
@@ -9,7 +12,7 @@ const H: usize = 32;
 
 #[test]
 fn host_policy_and_physics_match_gpu_rollout() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("host_policy_and_physics_match_gpu_rollout") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");

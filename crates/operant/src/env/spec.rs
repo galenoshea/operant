@@ -1,7 +1,7 @@
 //! Declarative environment specification ([`EnvSpec`]), contiguous [`SlotGrid`], and validated [`EnvLayout`].
 
 use crate::metrics::{MAX_METRICS, MetricSpec, SlotTag, metric_stride};
-use crate::{Error, Result};
+use crate::{ActionBranches, Error, Result};
 
 /// Alignment width for padded observation tiles and decoder/action-mask rows (`16`).
 pub const ROW: usize = 16;
@@ -81,10 +81,18 @@ pub struct EnvSpec {
     pub num_envs: usize,
     /// Exact observation values per slot (`1..=128`).
     pub obs_dim: usize,
-    /// Discrete actions per slot (`2..=15`).
+    /// Centralized critic input width per slot, or zero to use the actor observation.
+    pub critic_obs_dim: usize,
+    /// Discrete logit count (`2..=15`), summed across branches. Zero for continuous actions.
     pub n_actions: usize,
+    /// Branch layout for multi-discrete actions.
+    pub action_branches: ActionBranches,
+    /// Continuous action dimensions, or zero for discrete actions.
+    pub continuous_dims: usize,
     /// Whether `record_step` / `reset` writes dynamic legal-action masks to `StepIo::mask`.
     pub uses_action_mask: bool,
+    /// Whether the environment writes pre-reset observations for time-limit bootstrapping.
+    pub uses_final_observations: bool,
     /// Optional human-readable names for discrete actions `0..n_actions`.
     pub action_names: Vec<String>,
     /// Optional custom GPU metrics (`0..=16`) written per step into `StepIo::metrics`.
@@ -105,14 +113,53 @@ impl EnvSpec {
         Self {
             num_envs,
             obs_dim,
+            critic_obs_dim: 0,
             n_actions,
+            action_branches: ActionBranches::default(),
+            continuous_dims: 0,
             uses_action_mask: false,
+            uses_final_observations: false,
             action_names: Vec::new(),
             metric_specs: Vec::new(),
             slot_tags: Vec::new(),
             roles: Vec::new(),
             role_reward_weights: Vec::new(),
         }
+    }
+
+    /// Creates an environment with `dims` normalized continuous actions per slot in `[-1, 1]`.
+    #[must_use]
+    pub fn continuous(num_envs: usize, obs_dim: usize, dims: usize) -> Self {
+        Self {
+            continuous_dims: dims,
+            ..Self::new(num_envs, obs_dim, 0)
+        }
+    }
+
+    /// Creates an environment with one categorical choice per action branch in each slot.
+    #[must_use]
+    pub fn multi_discrete(num_envs: usize, obs_dim: usize, branches: ActionBranches) -> Self {
+        Self {
+            action_branches: branches,
+            ..Self::new(num_envs, obs_dim, branches.logit_count())
+        }
+    }
+
+    /// Enables centralized critic observations, aligned by slot with the actor observations.
+    #[must_use]
+    pub const fn critic_observations(mut self, dims: usize) -> Self {
+        self.critic_obs_dim = dims;
+        self
+    }
+
+    /// Requests exact time-limit bootstrapping from the pre-reset successor observations.
+    ///
+    /// Write `StepIo::final_obs` on every truncated slot, or `StepIo::final_critic_obs`
+    /// when using a centralized critic. Ordinary and terminal rows are ignored.
+    #[must_use]
+    pub const fn final_observations(mut self) -> Self {
+        self.uses_final_observations = true;
+        self
     }
 
     /// Declares that `reset` and `record_step` write dynamic legal-action masks into `StepIo::mask`.
@@ -336,6 +383,14 @@ impl RewardWeightTable {
         Ok(())
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn row(&self, slot: usize) -> Option<&[f32]> {
+        (slot < self.num_envs).then(|| {
+            let start = slot * self.metric_stride;
+            &self.weights[start..start + self.metric_stride]
+        })
+    }
+
     /// Flat `[num_envs * metric_stride]` host weight buffer.
     #[cfg(feature = "cuda")]
     #[must_use]
@@ -358,12 +413,20 @@ pub struct EnvLayout {
     pub num_envs: usize,
     /// Exact observation width (`1..=128`).
     pub obs_dim: usize,
+    /// Centralized critic input width per slot, or zero to use the actor observation.
+    pub critic_obs_dim: usize,
     /// Power-of-two padded observation stride (`16`, `32`, `64`, or `128`).
     pub obs_stride: usize,
-    /// Discrete action count (`2..=15`).
+    /// Discrete logit count, summed across branches. Zero for continuous actions.
     pub n_actions: usize,
+    /// Branch layout for multi-discrete actions.
+    pub action_branches: ActionBranches,
+    /// Continuous action dimensions, or zero for discrete actions.
+    pub continuous_dims: usize,
     /// Whether the environment writes dynamic legal-action masks into `StepIo::mask`.
     pub uses_action_mask: bool,
+    /// Whether the environment writes pre-reset observations for time-limit bootstrapping.
+    pub uses_final_observations: bool,
     /// Number of declared custom GPU metrics (`0..=16`).
     pub metric_count: usize,
     /// Power-of-two padded custom metrics stride (`0`, `1`, `2`, `4`, `8`, or `16`).
@@ -371,6 +434,34 @@ pub struct EnvLayout {
 }
 
 impl EnvLayout {
+    /// Padded action row width. Continuous rows use their first `continuous_dims` columns.
+    #[must_use]
+    pub const fn action_stride(&self) -> usize {
+        self.action_components().next_power_of_two()
+    }
+
+    /// Number of active action components per slot.
+    #[must_use]
+    pub const fn action_components(&self) -> usize {
+        if !self.action_branches.is_empty() {
+            self.action_branches.len()
+        } else if self.continuous_dims != 0 {
+            self.continuous_dims
+        } else {
+            1
+        }
+    }
+
+    /// Padded width of the centralized critic observation rows, or zero for a local critic.
+    #[must_use]
+    pub const fn critic_obs_stride(&self) -> usize {
+        if self.critic_obs_dim == 0 {
+            return 0;
+        }
+        let width = self.critic_obs_dim.next_power_of_two();
+        if width < ROW { ROW } else { width }
+    }
+
     /// Validates `spec`'s dimensions, action count, metric specs, action names, slot tags, and role contiguity.
     pub fn from_spec(spec: &EnvSpec) -> Result<Self> {
         let num_envs = spec.num_envs;
@@ -383,8 +474,34 @@ impl EnvLayout {
                 "obs has {obs_dim} values; 1..={MAX_OBS_DIM} supported"
             )));
         }
+        let critic_obs_dim = spec.critic_obs_dim;
+        if critic_obs_dim > MAX_OBS_DIM {
+            return Err(Error::Config(format!(
+                "critic observations have {critic_obs_dim} values; 0..={MAX_OBS_DIM} supported"
+            )));
+        }
         let n_actions = spec.n_actions;
-        if !(2..ROW).contains(&n_actions) {
+        let continuous_dims = spec.continuous_dims;
+        let action_branches = spec.action_branches;
+        if !action_branches.is_empty()
+            && (continuous_dims != 0 || n_actions != action_branches.logit_count())
+        {
+            return Err(Error::Config(
+                "multi-discrete actions require a matching discrete logit count".into(),
+            ));
+        }
+        if continuous_dims > 0 {
+            if continuous_dims > crate::policy::MAX_CONTINUOUS_DIMS
+                || n_actions != 0
+                || spec.uses_action_mask
+                || !spec.action_names.is_empty()
+            {
+                return Err(Error::Config(format!(
+                    "continuous actions require 1..={} dimensions, no discrete actions, names, or masks",
+                    crate::policy::MAX_CONTINUOUS_DIMS
+                )));
+            }
+        } else if !(2..ROW).contains(&n_actions) {
             return Err(Error::Config(format!(
                 "learner supports 2..={} discrete actions, got {n_actions}",
                 ROW - 1
@@ -436,7 +553,6 @@ impl EnvLayout {
             )));
         }
         if !spec.roles.is_empty() {
-            let mut covered = 0usize;
             for (i, r) in spec.roles.iter().enumerate() {
                 if r.name.is_empty() {
                     return Err(Error::Config(format!(
@@ -452,7 +568,21 @@ impl EnvLayout {
                         r.name
                     )));
                 }
-                covered += r.count;
+            }
+            let mut roles: Vec<_> = spec.roles.iter().collect();
+            roles.sort_unstable_by_key(|r| r.offset);
+            let mut covered = 0usize;
+            for r in roles {
+                let end = r.offset.checked_add(r.count).filter(|&e| e <= num_envs);
+                covered = match end {
+                    Some(end) if r.offset == covered => end,
+                    _ => {
+                        return Err(Error::Config(format!(
+                            "role '{}' must start at slot {covered} and end within {num_envs} slots",
+                            r.name
+                        )));
+                    }
+                };
             }
             if covered != num_envs {
                 return Err(Error::Config(format!(
@@ -464,8 +594,12 @@ impl EnvLayout {
             num_envs,
             obs_dim,
             obs_stride: obs_dim.next_power_of_two().max(ROW),
+            critic_obs_dim,
             n_actions,
+            action_branches,
+            continuous_dims,
             uses_action_mask: spec.uses_action_mask,
+            uses_final_observations: spec.uses_final_observations,
             metric_count: spec.metric_specs.len(),
             metric_stride: metric_stride(spec.metric_specs.len()),
         };

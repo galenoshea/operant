@@ -22,11 +22,15 @@
 //! ```
 //!
 //! See `operant-envs/examples/quickstart.rs` for a complete custom cuTile environment from
-//! `EnvHarness` → `Session::train_env` → saved `.policy` → CPU `HostPolicy`.
+//! `EnvHarness` → `Session::train` → saved `.policy` → CPU `HostPolicy`.
+
+mod action_branches;
+pub use action_branches::ActionBranches;
 
 #[cfg(feature = "cuda")]
 pub mod env;
 #[cfg(feature = "cuda")]
+#[doc(hidden)]
 pub mod kernels;
 pub mod metrics;
 pub mod policy;
@@ -61,7 +65,7 @@ pub mod prelude {
     };
     pub use crate::policy::{HostPolicy, ModelKind, PolicySet, PolicyWeights};
     pub use crate::rng::Xoshiro256PlusPlus;
-    pub use crate::{Error, Result};
+    pub use crate::{ActionBranches, Error, Result};
 
     #[cfg(feature = "cuda")]
     pub use crate::cutile::prelude::{

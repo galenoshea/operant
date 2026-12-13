@@ -353,6 +353,40 @@ mod rollout_k {
             .store(done_e.reshape(shape![BG, B, 1]), [0i32, t, 0i32]);
     }
 
+    /// Stores the final successor value in column 6 of the current transition.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn pack_final_value<
+        const BM: i32,
+        const BG: i32,
+        const B: i32,
+        const TB: i32,
+        const VALUE: i32,
+    >(
+        aux: &mut Tensor<f32, { [BG, TB, 8] }>,
+        dec: &Tensor<f32, { [-1, 16] }>,
+        term: &Tensor<f32, { [-1, 1] }>,
+        trunc: &Tensor<f32, { [-1, 1] }>,
+        t: i32,
+        row_b0: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let flags = shape![BM, 1];
+        let rb = row_b0 + pid.0;
+        let tm = term.partition(flags).load([rb, 0i32]);
+        let tr = trunc.partition(flags).load([rb, 0i32]);
+        let cutoff = tr - tm;
+        let cutoff_rows: Tile<f32, { [BM] }> = cutoff.reshape(shape![BM]);
+        let active: Tile<f32, { [] }> = reduce_max(cutoff_rows, 0i32);
+        let active: f32 = tile_to_scalar(active);
+        if active > 0.0f32 {
+            let zero = scalar_to_tile(0i32);
+            let d: Tile<f32, { [BM, 16] }> = dec.partition(shape![BM, 16]).load([pid.0, 0i32]);
+            let v: Tile<f32, { [BM, 1] }> = extract(d, [zero, scalar_to_tile(VALUE)]);
+            aux.partition_mut(shape![BG, B, 1])
+                .store(v.reshape(shape![BG, B, 1]), [0i32, t, 6i32]);
+        }
+    }
+
     /// Packs end-of-rollout bootstrap tuple `[v_H, r_{H-1}, term_{H-1}, trunc_{H-1}]` into `tail_out [A, 4]`.
     #[cutile::entry(unchecked_accesses = true)]
     pub unsafe fn pack_rollout_tail<const BM: i32, const N_ACT: i32>(

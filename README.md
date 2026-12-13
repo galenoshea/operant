@@ -20,8 +20,9 @@ captured CUDA graphs. The trainer pairs PPO and Muon with pluggable policies
 Rust and compiled with the
 [NVIDIA CUDA Rust stack](https://github.com/NVIDIA/cuda-rust).
 
-`v0.4.0-alpha.4` is in active development. The project's longer-term scope
-includes agentic training and high-throughput inference.
+`v0.4.0` adds bounded continuous actions, multi-discrete actions, and an
+optional centralized critic for multi-agent PPO with `Mlp`.
+[Action spaces and MAPPO](docs/USAGE.md#centralized-critic-mappo)
 
 ## Quickstart
 
@@ -56,6 +57,9 @@ operant = { git = "https://github.com/galenoshea/operant" }
 operant-monitor = { git = "https://github.com/galenoshea/operant", features = ["cuda"] }
 ```
 
+For headless training with `Session`, add `default-features = false` to the
+`operant-monitor` dependency and keep `features = ["cuda"]`.
+
 For CPU-only deployment / inference (`HostPolicy`, zero external dependencies):
 
 ```toml
@@ -79,16 +83,16 @@ loading the resulting policy on the CPU.
   Tensor Core paths support native `bf16` and `f32` storage with TF32 matrix
   multiplication. [Trainer](crates/operant/src/ppo/mod.rs)
 - **Extensible and reproducible.** Implement `Env` for custom environments
-  (`1..=128` observations, `2..=15` discrete actions, dynamic action masking)
+  (`1..=128` observations, masked discrete actions, or bounded continuous actions with MLP)
   and pick `MinGru`, `Mlp`, or a custom `Policy` via `Ppo::with_policy`.
   Training takes an explicit seed, and exported weights load into `HostPolicy`
   for CPU inference. [Custom environments](docs/USAGE.md#4-writing--testing-a-custom-environment-env) · [Policies](docs/USAGE.md#5-choosing-or-writing-a-policy-policy)
 
 ## Benchmarks
 
-Run the current throughput benchmarks from the workspace root. The harness
-warms up before timing and exercises CartPole, Lunar Lander, and stats
-readback. Pass a substring to select cases.
+Run the throughput benchmarks from the workspace root. The harness warms up
+before timing CartPole, Lunar Lander, Pendulum, multi-discrete actions,
+local and centralized critics, and stats readback. Pass a substring to select cases.
 
 ```sh
 cargo bench -p operant-envs --bench throughput
@@ -96,7 +100,7 @@ cargo bench -p operant-envs --bench throughput -- cartpole
 ```
 
 The historical comparison below was recorded on an NVIDIA RTX 3090 with
-CartPole. It uses PufferLib 5.0's recurrent MinGRU and Muon recipe,
+CartPole before exact time-limit bootstrapping was added. It uses PufferLib 5.0's recurrent MinGRU and Muon recipe,
 with a rollout horizon of 32 and
 16,384 rows per minibatch. Throughput is the median of three seeds in
 environment steps per second (SPS). Solve times show the range across seeds
@@ -118,7 +122,9 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 The workspace is split into three crates:
 - [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, `HostPolicy`, and raw `PpoStats`/`MetricSpec`/`SlotTag` contracts
 - [`crates/operant-monitor/`](crates/operant-monitor/) — terminal & log observability: live interactive `ratatui` dashboard (optional `tui` feature), `ConsoleReporter`, live `JsonlWriter`, and `Session`
-- [`crates/operant-envs/`](crates/operant-envs/) — reference GPU + CPU environments (`CartPole`, `LunarLander`), throughput benchmark (`cargo bench`), and terminal examples
+- [`crates/operant-envs/`](crates/operant-envs/) — GPU environments, CPU reference implementations, throughput benchmarks, and examples
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification on CPU and GPU. Release changes are in [CHANGELOG.md](CHANGELOG.md).
 
 Run the workspace checks from the repository root.
 

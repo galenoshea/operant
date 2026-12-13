@@ -1,9 +1,12 @@
 //! GPU↔CPU physics parity and end-to-end PPO training verification for `LunarLander`.
+#[path = "support/cuda.rs"]
+mod cuda;
+
+use operant::CudaContext;
 use operant::env::{EnvHarness, ROW};
 use operant::policy::HostPolicy;
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::rng::Xoshiro256PlusPlus;
-use operant::{CudaContext, is_cuda_available};
 use operant_envs::{
     LUNAR_LANDER_OBS_DIM, LanderAction, LanderOutcome, LunarLander, LunarLanderState,
     lunar_lander_step,
@@ -11,7 +14,7 @@ use operant_envs::{
 
 #[test]
 fn gpu_and_cpu_lunar_lander_physics_match() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("gpu_and_cpu_lunar_lander_physics_match") {
         return;
     }
     const N: usize = 32;
@@ -84,7 +87,7 @@ fn gpu_and_cpu_lunar_lander_physics_match() {
 
 #[test]
 fn ppo_learns_lunar_lander_and_lands_on_cpu_host_policy() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("ppo_learns_lunar_lander_and_lands_on_cpu_host_policy") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");

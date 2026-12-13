@@ -1,0 +1,11 @@
+# Changelog
+
+## 0.4.0 development
+
+- Added bounded continuous actions, multi-discrete actions, and optional centralized critics for MLP PPO.
+- Added input validation for PPO learning settings. Zero learning rate remains supported.
+- Multi-policy sessions save named weights together in one atomically replaced checkpoint. Single-policy files retain their existing format, and complete legacy sibling sets can still be loaded. See the [checkpoint migration example](docs/USAGE.md#running-a-saved-policy-on-cpu-hostpolicy-zero-cuda-deps).
+- Added exact time-limit bootstrapping for environments that provide pre-reset successor observations. CartPole, Lunar Lander, and Pendulum provide them. Custom environments can opt in through [the step contract](docs/USAGE.md#contract--tensor-layout).
+- Added CPU verification and an on-demand GPU workflow. Set `OPERANT_REQUIRE_GPU=1` to fail GPU tests when CUDA hardware is unavailable.
+- Added independent snapshot evaluation, asynchronous best-checkpoint selection, and CPU CartPole replay.
+- Added reproducible run directories with versioned manifests, curriculum events, raw evaluation results, and retained evaluation snapshots.

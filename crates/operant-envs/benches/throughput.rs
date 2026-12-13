@@ -9,25 +9,24 @@ use std::time::Instant;
 
 use operant::prelude::*;
 use operant_envs::{CartPole, LunarLander};
+use operant_envs::{cooperative_switches::CooperativeSwitches, pendulum::Pendulum};
+
+#[path = "../examples/support/two_choices.rs"]
+mod two_choices;
+
+use two_choices::TwoChoices;
 
 const WARMUP_ITERS: usize = 16;
 const BENCH_ITERS: usize = 500;
 const STATS_CALLS: usize = 100;
 
-fn bench_env<E: Env>(
-    label: &str,
-    stream: &Arc<CudaStream>,
-    cfg: PpoConfig,
-    env: E,
-    stats_every: usize,
-) -> Result<()> {
-    let mut ppo = Ppo::new(stream, cfg, env)?;
+fn bench_ppo<E: Env, M: Policy>(label: &str, mut ppo: Ppo<E, M>, stats_every: usize) -> Result<()> {
     for _ in 0..WARMUP_ITERS {
         ppo.enqueue_iterate()?;
     }
     ppo.synchronize()?;
 
-    let steps = cfg.steps_per_iteration();
+    let steps = ppo.steps_per_iteration();
     let t0 = Instant::now();
     for iter in 1..=BENCH_ITERS {
         ppo.enqueue_iterate()?;
@@ -139,7 +138,7 @@ fn main() -> Result<()> {
         if want(label) {
             let cfg = base_cfg(prec, exec);
             let env = CartPole::new(&stream, agents, cfg.seed + 1)?;
-            bench_env(label, &stream, cfg, env, every)?;
+            bench_ppo(label, Ppo::new(&stream, cfg, env)?, every)?;
         }
     }
 
@@ -161,7 +160,44 @@ fn main() -> Result<()> {
         if want(label) {
             let cfg = base_cfg(prec, exec);
             let env = LunarLander::new(&stream, agents, cfg.seed + 1)?;
-            bench_env(label, &stream, cfg, env, every)?;
+            bench_ppo(label, Ppo::new(&stream, cfg, env)?, every)?;
+        }
+    }
+
+    let vector_cfg = base_cfg(Precision::Bf16, Execution::Async);
+    let label = "pendulum 4096 bf16 async (continuous)";
+    if want(label) {
+        let env = Pendulum::new(&stream, agents, vector_cfg.seed.wrapping_add(1))?;
+        bench_ppo(
+            label,
+            Ppo::with_policy(&stream, vector_cfg, env, Mlp::default())?,
+            0,
+        )?;
+    }
+    for (label, masked) in [
+        ("multi-discrete 4096 bf16 async (unmasked)", false),
+        ("multi-discrete 4096 bf16 async (masked)", true),
+    ] {
+        if want(label) {
+            let env = TwoChoices::new(&stream, agents, masked)?;
+            bench_ppo(
+                label,
+                Ppo::with_policy(&stream, vector_cfg, env, Mlp::default())?,
+                0,
+            )?;
+        }
+    }
+    for (label, centralized) in [
+        ("mappo 4096 bf16 async (local critic)", false),
+        ("mappo 4096 bf16 async (central critic)", true),
+    ] {
+        if want(label) {
+            let env = CooperativeSwitches::new(&stream, agents / 2, centralized)?;
+            bench_ppo(
+                label,
+                Ppo::with_policy(&stream, vector_cfg, env, Mlp::default())?,
+                0,
+            )?;
         }
     }
 

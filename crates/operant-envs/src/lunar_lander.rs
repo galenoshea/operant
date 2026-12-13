@@ -306,6 +306,7 @@ pub mod lander_kernels {
     pub unsafe fn lunar_lander_step_kernel<const BM: i32>(
         state_io: &mut Tensor<f32, { [BM, 16] }>,
         obs_o: &mut Tensor<f32, { [BM, 16] }>,
+        final_o: &mut Tensor<f32, { [BM, 16] }>,
         rew_o: &mut Tensor<f32, { [BM, 1] }>,
         term_o: &mut Tensor<f32, { [BM, 1] }>,
         trunc_o: &mut Tensor<f32, { [BM, 1] }>,
@@ -594,6 +595,20 @@ pub mod lander_kernels {
         rew_o.store(rew);
         term_o.store(term_f);
         trunc_o.store(trunc_f);
+        let cutoff_rows: Tile<f32, { [BM] }> = trunc_f.reshape(shape![BM]);
+        let active: Tile<f32, { [] }> = reduce_max(cutoff_rows, 0i32);
+        let active: f32 = tile_to_scalar(active);
+        if active > 0.0f32 {
+            let f01: Tile<f32, { [BM, 2] }> = cat(x, y, 1i32);
+            let f23: Tile<f32, { [BM, 2] }> = cat(vx, vy, 1i32);
+            let f45: Tile<f32, { [BM, 2] }> = cat(th, om, 1i32);
+            let f67: Tile<f32, { [BM, 2] }> = cat(ll2, lr2, 1i32);
+            let f03: Tile<f32, { [BM, 4] }> = cat(f01, f23, 1i32);
+            let f47: Tile<f32, { [BM, 4] }> = cat(f45, f67, 1i32);
+            let f07: Tile<f32, { [BM, 8] }> = cat(f03, f47, 1i32);
+            let f015: Tile<f32, { [BM, 16] }> = cat(f07, z8, 1i32);
+            final_o.store(f015);
+        }
     }
 }
 
@@ -645,7 +660,7 @@ impl LunarLander {
 #[cfg(feature = "cuda")]
 impl Env for LunarLander {
     fn spec(&self) -> EnvSpec {
-        EnvSpec::new(self.n, LUNAR_LANDER_OBS_DIM, LUNAR_LANDER_ACTIONS)
+        EnvSpec::new(self.n, LUNAR_LANDER_OBS_DIM, LUNAR_LANDER_ACTIONS).final_observations()
     }
 
     fn reset(&mut self, stream: &Arc<CudaStream>, io: &mut StepIo<'_>) -> Result<()> {
@@ -654,11 +669,16 @@ impl Env for LunarLander {
     }
 
     fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
+        let final_obs = io
+            .final_obs
+            .as_deref_mut()
+            .ok_or_else(|| operant::Error::Config("LunarLander requires final_obs".into()))?;
         // SAFETY: `self.n % LBM == 0`; validated shapes match `lunar_lander_step_kernel`.
         let op = unsafe {
             lander_kernels::lunar_lander_step_kernel(
                 (&mut self.state).partition([LBM, STATE_COLS]),
                 (&mut *io.obs).partition([LBM, ROW]),
+                final_obs.partition([LBM, ROW]),
                 (&mut *io.rewards).partition([LBM, 1]),
                 (&mut *io.terminated).partition([LBM, 1]),
                 (&mut *io.truncated).partition([LBM, 1]),

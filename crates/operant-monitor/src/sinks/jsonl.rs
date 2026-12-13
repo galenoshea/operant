@@ -16,6 +16,7 @@ use super::RunSink;
 /// making it safe to tail live from external tools or forward into W&B / TensorBoard / DuckDB.
 pub struct JsonlWriter<W: Write = BufWriter<File>> {
     out: W,
+    run_id: Option<String>,
 }
 
 impl JsonlWriter<BufWriter<File>> {
@@ -30,6 +31,7 @@ impl JsonlWriter<BufWriter<File>> {
         let file = File::create(path)?;
         Ok(Self {
             out: BufWriter::new(file),
+            run_id: None,
         })
     }
 }
@@ -38,7 +40,13 @@ impl<W: Write> JsonlWriter<W> {
     /// Wraps any `std::io::Write` destination as a JSONL sink.
     #[must_use]
     pub fn from_writer(out: W) -> Self {
-        Self { out }
+        Self { out, run_id: None }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn with_run_id(mut self, run_id: String) -> Self {
+        self.run_id = Some(run_id);
+        self
     }
 
     /// Consumes the writer and returns the underlying destination.
@@ -51,7 +59,7 @@ impl<W: Write> JsonlWriter<W> {
 impl<W: Write> RunSink for JsonlWriter<W> {
     fn log(&mut self, stats: &PpoStats) -> Result<()> {
         let mut line = String::with_capacity(512);
-        write_stats_json(&mut line, stats);
+        write_stats_json(&mut line, stats, self.run_id.as_deref());
         line.push('\n');
         self.out.write_all(line.as_bytes())?;
         self.out.flush()?;
@@ -101,8 +109,13 @@ fn write_json_f32(out: &mut String, v: f32) {
 }
 
 /// Serializes one [`PpoStats`] snapshot as a single-line RFC 8259 JSON object.
-pub(super) fn write_stats_json(out: &mut String, stats: &PpoStats) {
+fn write_stats_json(out: &mut String, stats: &PpoStats, run_id: Option<&str>) {
     out.push('{');
+    if let Some(run_id) = run_id {
+        out.push_str("\"run_id\":");
+        write_json_str(out, run_id);
+        out.push(',');
+    }
     let _ = write!(
         out,
         "\"iter\":{},\"total_steps\":{},\"sps\":",

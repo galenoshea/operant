@@ -2,12 +2,15 @@
 //! `Env::action_names`, and rich `PpoStats` diagnostics (`clip_frac`, `explained_var`, `action_dist`).
 #![cfg(feature = "cuda")]
 
+#[path = "support/cuda.rs"]
+mod cuda;
+
 use std::sync::Arc;
 
 use cutile::prelude::*;
 use operant::env::{Env, EnvHarness, EnvSpec, MetricSpec, ROW, Scope, StepIo};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
-use operant::{CudaContext, CudaStream, Error, GpuTensor, Result, is_cuda_available, zeros};
+use operant::{CudaContext, CudaStream, Error, GpuTensor, Result, zeros};
 
 const TEST_BM: usize = 16;
 
@@ -172,7 +175,7 @@ fn small_cfg() -> PpoConfig {
 
 #[test]
 fn gpu_multi_axis_tags_and_custom_metrics_exact_parity() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("gpu_multi_axis_tags_and_custom_metrics_exact_parity") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");
@@ -273,7 +276,7 @@ fn gpu_multi_axis_tags_and_custom_metrics_exact_parity() {
 
 #[test]
 fn gpu_single_metric_stride_one_works() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("gpu_single_metric_stride_one_works") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");
@@ -291,7 +294,7 @@ fn gpu_single_metric_stride_one_works() {
 
 #[test]
 fn rejects_invalid_env_observability_metadata_before_gpu_alloc() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("rejects_invalid_env_observability_metadata_before_gpu_alloc") {
         return;
     }
     struct BadMetaEnv {
@@ -347,7 +350,7 @@ fn rejects_invalid_env_observability_metadata_before_gpu_alloc() {
 
 #[test]
 fn gpu_reward_terms_and_live_role_weight_updates_work() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("gpu_reward_terms_and_live_role_weight_updates_work") {
         return;
     }
     struct WeightedMetricEnv {
@@ -475,6 +478,26 @@ fn gpu_reward_terms_and_live_role_weight_updates_work() {
         .expect("set_reward_weights");
     ppo.set_role_reward_weights("B", &[("done_flag", -3.0)])
         .expect("set_role_reward_weights");
+    let left = ppo
+        .roles()
+        .iter()
+        .find(|role| role.name == "A")
+        .unwrap()
+        .offset;
+    let right = ppo
+        .roles()
+        .iter()
+        .find(|role| role.name == "B")
+        .unwrap()
+        .offset;
+    assert!(
+        ppo.reward_terms(left)
+            .any(|(name, weight)| name == "done_flag" && weight == 10.0)
+    );
+    assert!(
+        ppo.reward_terms(right)
+            .any(|(name, weight)| name == "done_flag" && weight == -3.0)
+    );
 
     assert!(matches!(
         ppo.set_reward_weights(&[("nonexistent", 1.0)]),

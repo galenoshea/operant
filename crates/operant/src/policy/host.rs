@@ -61,6 +61,9 @@ impl HostPolicy {
     ///
     /// Writes `n = logits_out.len().min(15)` action logits into `logits_out[..n]` (using the checkpoint's
     /// stored `n_actions` when non-zero to locate the value column, or `n` for legacy `v1`/`v2` files).
+    /// For continuous checkpoints, writes the unsquashed means instead.
+    /// For a centralized critic checkpoint, the actor head's value is not the centralized
+    /// estimate. Evaluate the attached critic separately on a centralized observation.
     pub fn forward_into(&mut self, obs: &[f32], logits_out: &mut [f32], reset: bool) -> f32 {
         let h = self.w.hidden;
         let d = obs.len().min(self.w.obs_stride);
@@ -104,19 +107,94 @@ impl HostPolicy {
         let x2 = &self.x2_buf;
         let dec = &self.w.dec;
         let dot = |col: usize| (0..h).map(|k| x2[k] * dec[k * ROW + col]).sum();
-        let val_col = if self.w.n_actions > 0 {
+        let val_col = if self.w.continuous_dims != 0 {
+            ROW - 1
+        } else if self.w.n_actions > 0 {
             self.w.n_actions.min(ROW - 1)
         } else {
             logits_out.len().min(ROW - 1)
         };
-        let out_n = logits_out.len().min(val_col);
+        let out_n = logits_out.len().min(if self.w.continuous_dims == 0 {
+            val_col
+        } else {
+            self.w.continuous_dims
+        });
         for (c, slot) in logits_out.iter_mut().enumerate().take(out_n) {
             *slot = dot(c);
         }
         dot(val_col)
     }
 
-    /// Allocation-free greedy action selection (`argmax` over `n_actions` logits).
+    /// Writes deterministic continuous actions (`tanh(mean)`) and returns the value estimate.
+    ///
+    /// `actions` must have exactly the checkpoint's continuous action dimensions.
+    pub fn act_continuous_into(&mut self, obs: &[f32], actions: &mut [f32]) -> crate::Result<f32> {
+        let dims = self.w.continuous_dims;
+        if dims == 0 || actions.len() != dims {
+            return Err(crate::Error::Config(format!(
+                "expected a continuous checkpoint and {dims} outputs, got {} outputs",
+                actions.len()
+            )));
+        }
+        let value = self.forward_into(obs, actions, false);
+        for action in actions {
+            *action = action.tanh();
+        }
+        Ok(value)
+    }
+
+    /// Chooses one greedy index per branch and returns the value estimate.
+    ///
+    /// For dynamic legal-action masks, use [`Self::forward_into`] and apply the mask to
+    /// the returned logits in branch order.
+    pub fn act_multi_discrete_into(
+        &mut self,
+        obs: &[f32],
+        actions: &mut [u32],
+    ) -> crate::Result<f32> {
+        let branches = self.w.action_branches;
+        if branches.is_empty() || actions.len() != branches.len() {
+            return Err(crate::Error::Config(format!(
+                "expected a multi-discrete checkpoint and {} output branches, got {}",
+                branches.len(),
+                actions.len()
+            )));
+        }
+        let mut logits = [0.0; ROW - 1];
+        let value = self.forward_into(obs, &mut logits, false);
+        let mut start = 0;
+        for (action, len) in actions.iter_mut().zip(branches.sizes()) {
+            let end = start + len;
+            *action = logits[start..end]
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(i, _)| i as u32);
+            start = end;
+        }
+        Ok(value)
+    }
+
+    /// Chooses the greedy scalar discrete action, returning an error for vector actions.
+    pub fn try_act_greedy(&mut self, obs: &[f32], reset: bool) -> crate::Result<u32> {
+        if self.w.continuous_dims != 0 {
+            return Err(crate::Error::Config(
+                "discrete action requested from a continuous checkpoint; use act_continuous_into"
+                    .into(),
+            ));
+        }
+        if !self.w.action_branches.is_empty() {
+            return Err(crate::Error::Config(
+                "scalar action requested from a multi-discrete checkpoint; use act_multi_discrete_into"
+                    .into(),
+            ));
+        }
+        Ok(self.act_greedy(obs, reset))
+    }
+
+    /// Allocation-free greedy action selection for a known scalar discrete checkpoint.
+    ///
+    /// Use [`Self::try_act_greedy`] when the checkpoint's action space is unknown.
     ///
     /// Uses the checkpoint's stored `n_actions` when available (`v3` checkpoints), falling back to
     /// `2` for legacy `v1`/`v2` binary checkpoints. For legacy multi-action `v2` checkpoints, use
@@ -130,7 +208,8 @@ impl HostPolicy {
         self.act_greedy_n(obs, n, reset)
     }
 
-    /// Allocation-free greedy action selection over an explicit `n_actions` (`2..=15`).
+    /// Allocation-free greedy selection for a known scalar discrete checkpoint with an explicit
+    /// `n_actions` (`2..=15`).
     pub fn act_greedy_n(&mut self, obs: &[f32], n_actions: usize, reset: bool) -> u32 {
         let n = n_actions.clamp(2, ROW - 1);
         let mut logits = [0.0_f32; ROW - 1];

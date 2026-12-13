@@ -64,6 +64,7 @@
 //! ```
 
 pub mod cartpole;
+pub mod cooperative_switches;
 pub mod lunar_lander;
 
 pub use cartpole::{CARTPOLE_MAX_STEPS, cartpole_step};
@@ -76,3 +77,5 @@ pub use lunar_lander::{
 };
 #[cfg(feature = "cuda")]
 pub use lunar_lander::{LunarLander, lander_kernels};
+
+pub mod pendulum;

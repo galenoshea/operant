@@ -309,9 +309,9 @@ dependencies = [
 
 [[package]]
 name = "cuda-async"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "961840efc3d51988378f0034b4bac542acb84f06e8df1004f359424d159b1d94"
+checksum = "bb788b82bf8a71380bdb897e240f3157a110a2776194819ed6a52de49babc856"
 dependencies = [
  "anyhow",
  "cuda-bindings",
@@ -326,9 +326,9 @@ dependencies = [
 
 [[package]]
 name = "cuda-bindings"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a12e76bac448d91e06d9fb00e5f8436f1b1d8f4bf4e30ab726653f730e09798"
+checksum = "2d4f9b152cd65e1ac389a663d09377ff1df313ddc8c7be341d98cba5715ad629"
 dependencies = [
  "bindgen",
  "libloading",
@@ -340,9 +340,9 @@ dependencies = [
 
 [[package]]
 name = "cuda-core"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce5018ded839c99013bf40ed6ab3b1b7607c3dc42c467df44806696c83c0b49c"
+checksum = "2e78348fcbfc8c0b96dd57634db66ae4ed1736f57454ab180ad12f245cf8f194"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -355,9 +355,9 @@ dependencies = [
 
 [[package]]
 name = "cuda-core-derive"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96c16463db7fbd722682324e8a2ec6ffff5e89d51dc6600bf9b6ac0c4b99eea8"
+checksum = "a0af486f17d8b89848ec7487eeefe186d4ea67e02ea00137aa47522bca60638e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -366,15 +366,15 @@ dependencies = [
 
 [[package]]
 name = "cuda-repr"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29f58586047c41b6ca8ac60605d9c126b6e2e251d364b763c32b5f73d64c19b2"
+checksum = "41fb845d2f06a43c19fc84186a4b454bb8095b74d6d849d48f1b6aacf9a2d929"
 
 [[package]]
 name = "cutile"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "827d0b143ab2517f4be0836baab4c78ac160aa6692d372cf87a747696d28156f"
+checksum = "08ff54e7d771cbe7f7ac127f11d49edd9aa9d7cccd97e47e50f3735dc34de981"
 dependencies = [
  "anyhow",
  "cuda-async",
@@ -396,9 +396,9 @@ dependencies = [
 
 [[package]]
 name = "cutile-compiler"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24f75cdf317b41412f0030b007ceced8245252a6e7c10ae80d99db6447841830"
+checksum = "f149312f0ea727d9794d664c744498a97db3671a4973dfe87a9ced618c127ba0"
 dependencies = [
  "anyhow",
  "cuda-async",
@@ -418,9 +418,9 @@ dependencies = [
 
 [[package]]
 name = "cutile-ir"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64d9786ad3cb0976f32624c47272b12860e5a9dabd515d9dda114a8f194b995d"
+checksum = "9aae8e31dd05ef9800ae01089d7f3c88942a705b8582b04fc24819d381be4a6b"
 dependencies = [
  "half",
  "indexmap",
@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "cutile-macro"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b64e80340d90420e2dcdf7ec90929b02a216681c6150c7368a1ca2efeec9ac40"
+checksum = "6fcbea79eeac3bbc3435d7abd0ec780ecad97fda336156b074fbffc233c1953e"
 dependencies = [
  "convert_case 0.8.0",
  "cutile-compiler",
@@ -1146,7 +1146,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "operant"
-version = "0.4.0-alpha.4"
+version = "0.4.0"
 dependencies = [
  "cuda-async",
  "cuda-core",
@@ -1156,22 +1156,24 @@ dependencies = [
 
 [[package]]
 name = "operant-envs"
-version = "0.4.0-alpha.4"
+version = "0.4.0"
 dependencies = [
- "cuda-async",
- "cuda-core",
  "cutile",
  "operant",
  "operant-monitor",
  "ratatui",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "operant-monitor"
-version = "0.4.0-alpha.4"
+version = "0.4.0"
 dependencies = [
  "operant",
  "ratatui",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -1629,9 +1631,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -1639,18 +1641,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1659,9 +1661,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

@@ -139,7 +139,7 @@ impl<E: Env, M: Policy> PpoBuilder<E, M> {
 
         for binding in self.bindings {
             let policy_spec = binding.spec?;
-            policy_spec.validate_layout(&layout)?;
+            super::validate_policy_layout(&policy_spec, &layout)?;
             if binding.roles.is_empty() {
                 return Err(Error::Config(
                     "policy binding must specify at least one role name".into(),

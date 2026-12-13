@@ -131,12 +131,56 @@ impl PpoConfig {
         (self.agents as u64).saturating_mul(self.horizon as u64)
     }
 
-    /// Validates shared PPO hyperparameters (`horizon`, `update_epochs`, `minibatch_size`, `agents`).
+    /// Validates shared PPO hyperparameters and rollout tiling.
     ///
     /// For multi-policy runs with unequal or frozen roles, per-policy slot-count checks are performed
     /// by [`super::PpoBuilder::build`].
     pub(super) fn validate_common(&self) -> Result<()> {
         let bad = |m: String| Err(Error::Config(m));
+        for (name, value, valid, range) in [
+            (
+                "gamma",
+                self.gamma,
+                (0.0..=1.0).contains(&self.gamma),
+                "[0, 1]",
+            ),
+            (
+                "gae_lambda",
+                self.gae_lambda,
+                (0.0..=1.0).contains(&self.gae_lambda),
+                "[0, 1]",
+            ),
+            (
+                "min_lr_ratio",
+                self.min_lr_ratio,
+                (0.0..=1.0).contains(&self.min_lr_ratio),
+                "[0, 1]",
+            ),
+            (
+                "momentum",
+                self.momentum,
+                (0.0..1.0).contains(&self.momentum),
+                "[0, 1)",
+            ),
+            ("lr", self.lr, self.lr >= 0.0, "[0, +inf)"),
+            ("clip", self.clip, self.clip >= 0.0, "[0, +inf)"),
+            ("vf_clip", self.vf_clip, self.vf_clip >= 0.0, "[0, +inf)"),
+            ("vf_coef", self.vf_coef, self.vf_coef >= 0.0, "[0, +inf)"),
+            ("ent_coef", self.ent_coef, self.ent_coef >= 0.0, "[0, +inf)"),
+            (
+                "max_grad_norm",
+                self.max_grad_norm,
+                self.max_grad_norm > 0.0,
+                "(0, +inf)",
+            ),
+        ] {
+            if !value.is_finite() || !valid {
+                return bad(format!("{name} must be finite and in {range}, got {value}"));
+            }
+        }
+        if self.total_timesteps == 0 {
+            return bad("total_timesteps must be positive, got 0".into());
+        }
         if !matches!(self.horizon, 16 | 32 | 64) {
             return bad(format!(
                 "horizon must be 16, 32, or 64, got {}",
@@ -210,7 +254,8 @@ impl PpoConfig {
         policy: &M,
     ) -> Result<EnvLayout> {
         let layout = self.validate_for(env)?;
-        policy.validate_layout(&layout)?;
+        super::validate_policy_layout(policy, &layout)?;
+        super::critic::validate_warm_start(layout, policy.initial_critic_weights(0))?;
         Ok(layout)
     }
 }
@@ -243,10 +288,91 @@ pub(super) struct Hyper {
     pub(super) tc: usize,
     pub(super) obs_dim: usize,
     pub(super) obs_stride: usize,
+    pub(super) critic_obs_dim: usize,
+    pub(super) critic_obs_stride: usize,
     pub(super) n_actions: usize,
+    pub(super) action_branches: crate::ActionBranches,
+    pub(super) continuous_dims: usize,
+    pub(super) action_stride: usize,
     pub(super) uses_action_mask: bool,
     /// Uses categorical `ppo_seq_cat` / `ppo_seq_cat_unmasked` whenever `n_actions > 2` or masked.
     pub(super) use_cat: bool,
     pub(super) total_epochs: f32,
     pub(super) inv_nt: f32,
+}
+
+impl Hyper {
+    pub(super) const fn value_col(&self) -> usize {
+        if self.continuous_dims == 0 {
+            self.n_actions
+        } else {
+            crate::env::ROW - 1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_numeric_settings_without_cuda() {
+        PpoConfig::default().validate().unwrap();
+        type Setter = fn(&mut PpoConfig, f32);
+        let fields: [(&str, Setter, &[f32], &[f32]); 10] = [
+            ("gamma", |c, v| c.gamma = v, &[0.0, 1.0], &[-0.01, 1.5]),
+            (
+                "gae_lambda",
+                |c, v| c.gae_lambda = v,
+                &[0.0, 1.0],
+                &[-0.01, 1.01],
+            ),
+            (
+                "min_lr_ratio",
+                |c, v| c.min_lr_ratio = v,
+                &[0.0, 1.0],
+                &[-0.01, 1.01],
+            ),
+            (
+                "momentum",
+                |c, v| c.momentum = v,
+                &[0.0, 0.999],
+                &[-0.01, 1.0],
+            ),
+            ("lr", |c, v| c.lr = v, &[0.0], &[-0.01]),
+            ("clip", |c, v| c.clip = v, &[0.0], &[-0.01]),
+            ("vf_clip", |c, v| c.vf_clip = v, &[0.0], &[-0.01]),
+            ("vf_coef", |c, v| c.vf_coef = v, &[0.0], &[-0.01]),
+            ("ent_coef", |c, v| c.ent_coef = v, &[0.0], &[-0.01]),
+            (
+                "max_grad_norm",
+                |c, v| c.max_grad_norm = v,
+                &[f32::MIN_POSITIVE],
+                &[0.0, -0.01],
+            ),
+        ];
+        for (name, set, valid, invalid) in fields {
+            for &value in valid {
+                let mut cfg = PpoConfig::default();
+                set(&mut cfg, value);
+                cfg.validate().unwrap();
+            }
+            for value in invalid
+                .iter()
+                .copied()
+                .chain([f32::NAN, f32::INFINITY, f32::NEG_INFINITY])
+            {
+                let mut cfg = PpoConfig::default();
+                set(&mut cfg, value);
+                assert!(matches!(cfg.validate(), Err(Error::Config(msg)) if msg.contains(name)));
+            }
+        }
+        let cfg = PpoConfig {
+            total_timesteps: 0,
+            ..PpoConfig::default()
+        };
+        assert!(
+            matches!(cfg.validate(), Err(Error::Config(msg)) if msg.contains("total_timesteps"))
+        );
+    }
 }

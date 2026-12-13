@@ -1,6 +1,9 @@
 //! Finite-difference verification of the active generic PPO forward/loss/backward/reduce kernels
 //! (`enc_gru1_fwd`, `gru2_fwd`, `dec_fwd`, `ppo_seq`, `dec_bwd`, `gru2_bwd_fused`,
 //! `gru1_enc_bwd_fused`, `reduce_all_grads`) across both `f32` (`TF32`) and `bf16`.
+#[path = "support/cuda.rs"]
+mod cuda;
+
 use cutile::core::bf16;
 use cutile::prelude::*;
 use cutile::tile_kernel::CompileOptions;
@@ -8,7 +11,7 @@ use operant::kernels::{
     dec_bwd, dec_fwd, enc_gru1_fwd, gru1_enc_bwd_fused, gru2_bwd_fused, gru2_fwd, ppo_seq,
     ppo_seq_cat, ppo_seq_cat_unmasked, reduce_all_grads,
 };
-use operant::{CudaContext, generics, is_cuda_available, tensor_from_host, tensor_to_host, zeros};
+use operant::{CudaContext, generics, tensor_from_host, tensor_to_host, zeros};
 
 const B: usize = 4;
 const T: usize = 32;
@@ -255,7 +258,7 @@ fn run_gpu_grads<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
             HP[5] as f32,
             inv_nt,
         )
-        .generics(generics![dtype, B, T, TB, T / 4])
+        .generics(generics![dtype, B, T, TB, T / 4, false])
         .sync_on(&stream)
         .unwrap();
 
@@ -467,7 +470,7 @@ fn check_gradients<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
 
 #[test]
 fn f32_backward_matches_finite_differences() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("f32_backward_matches_finite_differences") {
         return;
     }
     check_gradients("f32", "true", |x| x, 1.5e-2, 5e-4);
@@ -475,7 +478,7 @@ fn f32_backward_matches_finite_differences() {
 
 #[test]
 fn bf16_backward_matches_finite_differences() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("bf16_backward_matches_finite_differences") {
         return;
     }
     check_gradients("bf16", "false", bf16::from_f32, 6e-2, 2e-3);
@@ -540,6 +543,7 @@ fn host_cat_loss<const N_ACT: usize>(
 
 fn check_ppo_seq_cat<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
     dtype: &str,
+    masked: bool,
     to_f32: impl Fn(E) -> f32,
     rel_tol: f64,
     abs_tol: f64,
@@ -564,7 +568,7 @@ fn check_ppo_seq_cat<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
             let illegal2 = (a * 3 + t + 2) % N_ACT;
             let mut legal_actions = Vec::new();
             for c in 0..N_ACT {
-                if c != illegal && (c != illegal2 || legal_actions.len() < 2) {
+                if !masked || (c != illegal && (c != illegal2 || legal_actions.len() < 2)) {
                     mask[r * 16 + c] = 1.0;
                     legal_actions.push(c);
                 }
@@ -605,27 +609,49 @@ fn check_ppo_seq_cat<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
     let mut stats_d = zeros::<f32>(&stream, &[CAT_A, 16]).unwrap();
     let inv_nt = 1.0 / (CAT_A * T) as f32;
 
-    // SAFETY: shapes match `ppo_seq_cat` partition contract (`CAT_NB = 8`, `TB = 128`, `N_ACT = 5`).
+    // SAFETY: both variants use the same verified sequence shapes. The masked path
+    // gets one legal-action row per transition and the unmasked path needs none.
     unsafe {
-        ppo_seq_cat(
-            (&mut gdec_d).partition([1, TB, 16]),
-            (&mut stats_d).partition([B, 16]),
-            &dec_d,
-            &aux_d,
-            &mask_d,
-            &tail_d,
-            0,
-            HP[0] as f32,
-            HP[1] as f32,
-            HP[2] as f32,
-            HP[3] as f32,
-            HP[4] as f32,
-            HP[5] as f32,
-            inv_nt,
-        )
-        .generics(generics![dtype, B, T, TB, T / 4, N_ACT])
-        .sync_on(&stream)
-        .unwrap();
+        if masked {
+            ppo_seq_cat(
+                (&mut gdec_d).partition([1, TB, 16]),
+                (&mut stats_d).partition([B, 16]),
+                &dec_d,
+                &aux_d,
+                &mask_d,
+                &tail_d,
+                0,
+                HP[0] as f32,
+                HP[1] as f32,
+                HP[2] as f32,
+                HP[3] as f32,
+                HP[4] as f32,
+                HP[5] as f32,
+                inv_nt,
+            )
+            .generics(generics![dtype, B, T, TB, T / 4, N_ACT, false])
+            .sync_on(&stream)
+            .unwrap();
+        } else {
+            ppo_seq_cat_unmasked(
+                (&mut gdec_d).partition([1, TB, 16]),
+                (&mut stats_d).partition([B, 16]),
+                &dec_d,
+                &aux_d,
+                &tail_d,
+                0,
+                HP[0] as f32,
+                HP[1] as f32,
+                HP[2] as f32,
+                HP[3] as f32,
+                HP[4] as f32,
+                HP[5] as f32,
+                inv_nt,
+            )
+            .generics(generics![dtype, B, T, TB, T / 4, N_ACT, false])
+            .sync_on(&stream)
+            .unwrap();
+        }
     }
 
     let gdec_host: Vec<f32> = tensor_to_host(&gdec_d, &stream)
@@ -704,209 +730,169 @@ fn check_ppo_seq_cat<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
 
 #[test]
 fn ppo_seq_cat_masked_f32_and_bf16_match_finite_differences() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("ppo_seq_cat_masked_f32_and_bf16_match_finite_differences") {
         return;
     }
-    check_ppo_seq_cat::<f32>("f32", |x| x, 5e-3, 1e-6);
-    check_ppo_seq_cat::<bf16>("bf16", bf16::to_f32, 2e-2, 2e-5);
+    check_ppo_seq_cat::<f32>("f32", true, |x| x, 5e-3, 1e-6);
+    check_ppo_seq_cat::<bf16>("bf16", true, bf16::to_f32, 2e-2, 2e-5);
+}
+
+#[test]
+fn ppo_seq_cat_unmasked_f32_and_bf16_match_finite_differences() {
+    if !cuda::gpu_available("ppo_seq_cat_unmasked_f32_and_bf16_match_finite_differences") {
+        return;
+    }
+    check_ppo_seq_cat::<f32>("f32", false, |x| x, 5e-3, 1e-6);
+    check_ppo_seq_cat::<bf16>("bf16", false, bf16::to_f32, 2e-2, 2e-5);
 }
 
 #[test]
 fn gae_handles_ordinary_terminal_truncated_and_horizon_boundaries() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("gae_handles_ordinary_terminal_truncated_and_horizon_boundaries") {
         return;
     }
-    // Horizon = 4 (1 chunk of 4), 1 group of B = 4 agents so each agent isolates one boundary case:
-    //   agent 0: ordinary steps + ordinary horizon cut (tail v_H = 10.0)
-    //   agent 1: true terminal after step 1 (term = 1 at row 2) + true terminal at horizon
-    //   agent 2: time-limit truncation after step 1 (trunc = 1 at row 2, wildly different reset V = 100.0)
-    //   agent 3: time-limit truncation at horizon (tail v_H = 999.0 must be ignored; self-bootstrap)
-    const BT: usize = 4;
-    const BB: usize = 4;
-    const BTB: usize = BT * BB;
+    const T: usize = 8;
+    const B: usize = 4;
+    const TB: usize = T * B;
     const GAMMA: f32 = 0.9;
-    const LAM: f32 = 0.8;
-    const VF_COEF: f32 = 1.0;
-    const INV_NT: f32 = 1.0 / (BB * BT) as f32;
-    let ridx = |a: usize, t: usize| t * BB + a;
-
-    let ctx = CudaContext::new(0).expect("ctx");
-    let stream = ctx.new_stream().expect("stream");
-
-    let mut dec = vec![0.0_f32; BTB * 16];
-    let mut aux = vec![0.0_f32; BTB * 8];
-    let mut mask = vec![0.0_f32; BTB * 16];
-    let mut tail = vec![0.0_f32; BB * 4];
-
-    // Values per agent across t = 0..4
-    let v_mat: [[f32; BT]; BB] = [
-        [1.0, 2.0, 3.0, 4.0],   // agent 0: ordinary
-        [1.0, 2.0, 50.0, 6.0],  // agent 1: terminal after t=1 (row 2 has reset V=50)
-        [1.0, 2.0, 100.0, 8.0], // agent 2: truncated after t=1 (row 2 has reset V=100)
-        [1.0, 2.0, 3.0, 5.0],   // agent 3: truncated at horizon (t=3)
-    ];
-    // Rewards r_t stored at row t+1 (for t=0..3) and tail[a*4+1] (for t=3)
-    let r_mat: [[f32; BT]; BB] = [
-        [1.0, 1.0, 1.0, 1.0],
-        [1.0, 2.0, 1.0, 3.0],
-        [1.0, 5.0, 1.0, 1.0],
-        [1.0, 1.0, 1.0, 4.0],
-    ];
-
-    for a in 0..BB {
-        for t in 0..BT {
-            let r = ridx(a, t);
-            dec[r * 16 + 2] = v_mat[a][t]; // binary value col
-            aux[r * 8 + 1] = -core::f32::consts::LN_2; // old_lp matches uniform logits=0
-            aux[r * 8 + 2] = v_mat[a][t]; // old_v = v so vf_clip never clips
-            mask[r * 16] = 1.0;
-            mask[r * 16 + 1] = 1.0;
+    const LAMBDA: f32 = 0.8;
+    const INV_NT: f32 = 1.0 / TB as f32;
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let mut dec = vec![0.0; TB * 16];
+    let mut aux = vec![0.0; TB * 8];
+    let mut tail = [0.0; B * 4];
+    let values = |a: usize, t: usize| {
+        if a == 2 && t == 2 {
+            100.0
+        } else {
+            t as f32 + 1.0
+        }
+    };
+    // Four lanes cover ordinary horizon bootstrap, simultaneous terminal/timeout,
+    // a mid-chunk time limit, and cutoffs at the chunk edge and rollout boundary.
+    let flags = |a, t| match (a, t) {
+        (1, 1 | 7) => (1.0, 1.0),
+        (2, 1) | (3, 3 | 7) => (0.0, 1.0),
+        _ => (0.0, 0.0),
+    };
+    let final_value = |a: usize, t: usize| (t + a + 2) as f32;
+    let horizon_value = |a: usize| 100.0 + a as f32;
+    for a in 0..B {
+        for t in 0..T {
+            let row = t * B + a;
+            dec[row * 16 + 2] = values(a, t);
+            aux[row * 8 + 1] = -core::f32::consts::LN_2;
+            aux[row * 8 + 2] = values(a, t);
+            aux[row * 8 + 6] = final_value(a, t);
             if t > 0 {
-                aux[r * 8 + 3] = r_mat[a][t - 1];
+                let (terminal, timeout) = flags(a, t - 1);
+                aux[row * 8 + 3..row * 8 + 6].copy_from_slice(&[1.0, terminal, timeout]);
             }
         }
-        tail[a * 4 + 1] = r_mat[a][BT - 1];
-    }
-    // Agent 0: ordinary horizon cut with v_H = 10.0
-    tail[0] = 10.0;
-    // Agent 1: true terminal after t=1 (stored at row t=2) and at horizon (tail)
-    aux[ridx(1, 2) * 8 + 4] = 1.0;
-    tail[4] = 777.0; // must be ignored on term=1
-    tail[4 + 2] = 1.0;
-    // Agent 2: time-limit truncation after t=1 (stored at row t=2); ordinary horizon cut v_H=12.0
-    aux[ridx(2, 2) * 8 + 5] = 1.0;
-    tail[8] = 12.0;
-    // Agent 3: time-limit truncation at horizon; v_H=999.0 must be ignored (boot_v = v[3] = 5.0)
-    tail[12] = 999.0;
-    tail[12 + 3] = 1.0;
-
-    // Hand-computed exact expected advantages for every (agent, t):
-    // Agent 0 (ordinary + horizon v_H=10):
-    let a0_3 = 1.0 + GAMMA * 10.0 - 4.0; // 6.0
-    let a0_2 = (1.0 + GAMMA * 4.0 - 3.0) + GAMMA * LAM * a0_3;
-    let a0_1 = (1.0 + GAMMA * 3.0 - 2.0) + GAMMA * LAM * a0_2;
-    let a0_0 = (1.0 + GAMMA * 2.0 - 1.0) + GAMMA * LAM * a0_1;
-    // Agent 1 (terminal at t=1 and t=3):
-    let a1_3 = 3.0 - 6.0; // -3.0 (terminal at horizon, 777 ignored)
-    let a1_2 = (1.0 + GAMMA * 6.0 - 50.0) + GAMMA * LAM * a1_3;
-    let a1_1 = 2.0 - 2.0; // 0.0 (terminal after t=1: V=50 ignored, trace cut!)
-    let a1_0 = (1.0 + GAMMA * 2.0 - 1.0) + GAMMA * LAM * a1_1;
-    // Agent 2 (truncation after t=1 -> self-bootstrap V[1]=2.0, trace cut! Next ep V[2]=100 ignored):
-    let a2_3 = 1.0 + GAMMA * 12.0 - 8.0;
-    let a2_2 = (1.0 + GAMMA * 8.0 - 100.0) + GAMMA * LAM * a2_3;
-    let a2_1 = 5.0 + GAMMA * 2.0 - 2.0; // 4.8 (V=100 ignored & a2_2 trace cut!)
-    let a2_0 = (1.0 + GAMMA * 2.0 - 1.0) + GAMMA * LAM * a2_1;
-    // Agent 3 (truncation at horizon -> self-bootstrap V[3]=5.0, v_H=999 ignored):
-    let a3_3 = 4.0 + GAMMA * 5.0 - 5.0; // 3.5
-    let a3_2 = (1.0 + GAMMA * 5.0 - 3.0) + GAMMA * LAM * a3_3;
-    let a3_1 = (1.0 + GAMMA * 3.0 - 2.0) + GAMMA * LAM * a3_2;
-    let a3_0 = (1.0 + GAMMA * 2.0 - 1.0) + GAMMA * LAM * a3_1;
-    let expected = [
-        [a0_0, a0_1, a0_2, a0_3],
-        [a1_0, a1_1, a1_2, a1_3],
-        [a2_0, a2_1, a2_2, a2_3],
-        [a3_0, a3_1, a3_2, a3_3],
-    ];
-
-    let dec_d = tensor_from_host(&stream, &dec, &[1, BTB, 16]).unwrap();
-    let aux_d = tensor_from_host(&stream, &aux, &[1, BTB, 8]).unwrap();
-    let mask_d = tensor_from_host(&stream, &mask, &[1, BTB, 16]).unwrap();
-    let tail_d = tensor_from_host(&stream, &tail, &[BB, 4]).unwrap();
-    let mut gdec_bin = zeros::<f32>(&stream, &[1, BTB, 16]).unwrap();
-    let mut gdec_cat = zeros::<f32>(&stream, &[1, BTB, 16]).unwrap();
-    let mut gdec_unmasked = zeros::<f32>(&stream, &[1, BTB, 16]).unwrap();
-    let mut stats = zeros::<f32>(&stream, &[BB, 16]).unwrap();
-
-    // SAFETY: shapes match single-chunk `BT = 4`, `BB = 4` contracts for all three kernels.
-    unsafe {
-        ppo_seq(
-            (&mut gdec_bin).partition([1, BTB, 16]),
-            (&mut stats).partition([BB, 16]),
-            &dec_d,
-            &aux_d,
-            &tail_d,
-            0,
-            GAMMA,
-            LAM,
-            0.2,
-            100.0,
-            VF_COEF,
-            0.0,
-            INV_NT,
-        )
-        .generics(generics!["f32", BB, BT, BTB, 1])
-        .sync_on(&stream)
-        .unwrap();
-
-        ppo_seq_cat(
-            (&mut gdec_cat).partition([1, BTB, 16]),
-            (&mut stats).partition([BB, 16]),
-            &dec_d,
-            &aux_d,
-            &mask_d,
-            &tail_d,
-            0,
-            GAMMA,
-            LAM,
-            0.2,
-            100.0,
-            VF_COEF,
-            0.0,
-            INV_NT,
-        )
-        .generics(generics!["f32", BB, BT, BTB, 1, 2])
-        .sync_on(&stream)
-        .unwrap();
-
-        ppo_seq_cat_unmasked(
-            (&mut gdec_unmasked).partition([1, BTB, 16]),
-            (&mut stats).partition([BB, 16]),
-            &dec_d,
-            &aux_d,
-            &tail_d,
-            0,
-            GAMMA,
-            LAM,
-            0.2,
-            100.0,
-            VF_COEF,
-            0.0,
-            INV_NT,
-        )
-        .generics(generics!["f32", BB, BT, BTB, 1, 2])
-        .sync_on(&stream)
-        .unwrap();
+        let (terminal, timeout) = flags(a, T - 1);
+        tail[a * 4..a * 4 + 4].copy_from_slice(&[horizon_value(a), 1.0, terminal, timeout]);
     }
 
-    let gb = tensor_to_host(&gdec_bin, &stream).unwrap();
-    let gc = tensor_to_host(&gdec_cat, &stream).unwrap();
-    let gu = tensor_to_host(&gdec_unmasked, &stream).unwrap();
-    // With vf_clip unclipped, g_v = inv_nt * vf_coef * (v - ret) = -inv_nt * vf_coef * adv.
-    for (a, exp_row) in expected.iter().enumerate() {
-        for (t, &exp) in exp_row.iter().enumerate() {
-            let r = ridx(a, t);
-            let adv_bin = -gb[r * 16 + 2] / (INV_NT * VF_COEF);
-            let adv_cat = -gc[r * 16 + 2] / (INV_NT * VF_COEF);
-            let adv_unm = -gu[r * 16 + 2] / (INV_NT * VF_COEF);
-            assert!(
-                (adv_bin - exp).abs() < 1e-4,
-                "ppo_seq (a={a}, t={t}): got adv={adv_bin}, expected {exp}"
-            );
-            assert!(
-                (adv_cat - exp).abs() < 1e-4,
-                "ppo_seq_cat (a={a}, t={t}): got adv={adv_cat}, expected {exp}"
-            );
-            assert!(
-                (adv_unm - exp).abs() < 1e-4,
-                "ppo_seq_cat_unmasked (a={a}, t={t}): got adv={adv_unm}, expected {exp}"
-            );
-            for col in 0..16 {
-                assert!(
-                    (gc[r * 16 + col] - gu[r * 16 + col]).abs() < 1e-6,
-                    "unmasked vs masked mismatch at ({r},{col}): {} vs {}",
-                    gc[r * 16 + col],
-                    gu[r * 16 + col]
-                );
+    let dec = tensor_from_host(&stream, &dec, &[1, TB, 16]).unwrap();
+    let aux = tensor_from_host(&stream, &aux, &[1, TB, 8]).unwrap();
+    let mask = tensor_from_host(&stream, &[1.0; TB * 16], &[1, TB, 16]).unwrap();
+    let tail = tensor_from_host(&stream, &tail, &[B, 4]).unwrap();
+    let mut binary = zeros::<f32>(&stream, &[1, TB, 16]).unwrap();
+    let mut masked = zeros::<f32>(&stream, &[1, TB, 16]).unwrap();
+    let mut unmasked = zeros::<f32>(&stream, &[1, TB, 16]).unwrap();
+    let mut stats = zeros::<f32>(&stream, &[B, 16]).unwrap();
+    for exact in [false, true] {
+        // SAFETY: one group of B agents, with T timesteps and the model's 16-column decoder.
+        unsafe {
+            ppo_seq(
+                (&mut binary).partition([1, TB, 16]),
+                (&mut stats).partition([B, 16]),
+                &dec,
+                &aux,
+                &tail,
+                0,
+                GAMMA,
+                LAMBDA,
+                0.2,
+                100.0,
+                1.0,
+                0.0,
+                INV_NT,
+            )
+            .generics(generics!["f32", B, T, TB, T / 4, exact])
+            .sync_on(&stream)
+            .unwrap();
+            ppo_seq_cat(
+                (&mut masked).partition([1, TB, 16]),
+                (&mut stats).partition([B, 16]),
+                &dec,
+                &aux,
+                &mask,
+                &tail,
+                0,
+                GAMMA,
+                LAMBDA,
+                0.2,
+                100.0,
+                1.0,
+                0.0,
+                INV_NT,
+            )
+            .generics(generics!["f32", B, T, TB, T / 4, 2, exact])
+            .sync_on(&stream)
+            .unwrap();
+            ppo_seq_cat_unmasked(
+                (&mut unmasked).partition([1, TB, 16]),
+                (&mut stats).partition([B, 16]),
+                &dec,
+                &aux,
+                &tail,
+                0,
+                GAMMA,
+                LAMBDA,
+                0.2,
+                100.0,
+                1.0,
+                0.0,
+                INV_NT,
+            )
+            .generics(generics!["f32", B, T, TB, T / 4, 2, exact])
+            .sync_on(&stream)
+            .unwrap();
+        }
+        let outputs =
+            [&binary, &masked, &unmasked].map(|buf| tensor_to_host(buf, &stream).unwrap());
+        for a in 0..B {
+            let mut adv = 0.0;
+            for t in (0..T).rev() {
+                let (term, timeout) = flags(a, t);
+                let bootstrap = match (term != 0.0, timeout != 0.0, exact) {
+                    (true, _, _) => 0.0,
+                    (false, true, true) => final_value(a, t),
+                    (false, true, false) => values(a, t),
+                    _ if t + 1 == T => horizon_value(a),
+                    _ => values(a, t + 1),
+                };
+                let continuation = if term + timeout == 0.0 {
+                    GAMMA * LAMBDA * adv
+                } else {
+                    0.0
+                };
+                adv = 1.0 + GAMMA * bootstrap - values(a, t) + continuation;
+                if exact && a == 2 && t == 1 {
+                    assert!((adv - 3.5).abs() < 1e-6);
+                }
+                let row = (t * B + a) * 16;
+                for (kind, out) in ["binary", "masked", "unmasked"].into_iter().zip(&outputs) {
+                    let actual = -out[row + 2] / INV_NT;
+                    assert!(
+                        (actual - adv).abs() < 1e-4,
+                        "{kind} exact={exact} slot={a} step={t}: expected {adv}, got {actual}"
+                    );
+                }
+                for col in 0..16 {
+                    assert!((outputs[1][row + col] - outputs[2][row + col]).abs() < 1e-6);
+                }
             }
         }
     }

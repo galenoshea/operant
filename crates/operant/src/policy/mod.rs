@@ -12,6 +12,9 @@ mod mlp;
 pub use checkpoint::{ModelKind, PolicySet, PolicyWeights};
 pub use host::HostPolicy;
 
+/// Maximum continuous action dimensions in the 16-column Gaussian MLP head.
+pub const MAX_CONTINUOUS_DIMS: usize = 7;
+
 #[cfg(feature = "cuda")]
 mod gpu {
     use std::sync::Arc;
@@ -130,6 +133,10 @@ mod gpu {
         pub obs_stride: usize,
         /// Discrete actions (`2..=15`).
         pub n_actions: usize,
+        /// Independent categorical branches packed into the decoder action columns.
+        pub action_branches: crate::ActionBranches,
+        /// Continuous action dimensions, or zero for discrete actions.
+        pub continuous_dims: usize,
         /// Whether the environment writes dynamic legal-action masks to `StepIo::mask`.
         pub uses_action_mask: bool,
         /// Number of rollout slots (`1` for sync, `2` for async).
@@ -192,6 +199,9 @@ mod gpu {
         pub dec_out: &'a mut GpuTensor<f32>,
         /// Persist updated recurrent state (`false` for read-only end-of-rollout value bootstrapping).
         pub update_state: bool,
+        /// Actual terminal and truncation flags for optional block skipping during final value inference.
+        /// In this mode `term` and `trunc` are zero so a custom policy preserves pre-reset history.
+        pub cutoff: Option<(&'a GpuTensor<f32>, &'a GpuTensor<f32>)>,
     }
 
     /// Device buffers passed into [`PolicyState::record_forward`].
@@ -231,9 +241,49 @@ mod gpu {
         /// Allocated device state (weights, Muon momentum, recurrent state, scratch) for activation type `A`.
         type State<A: Elem>: PolicyState<A>;
 
+        /// Opts into the Gaussian decoder layout used for continuous actions.
+        ///
+        /// The decoder writes means starting at column 0, log-scale parameters starting at
+        /// column 8, and the value at column 15.
+        fn supports_continuous_actions(&self) -> bool {
+            false
+        }
+
+        /// Opts into concatenated categorical logits, one group per multi-discrete branch.
+        fn supports_multi_discrete_actions(&self) -> bool {
+            false
+        }
+
+        /// Opts into training with a separate centralized critic.
+        ///
+        /// The actor must export MLP-compatible weights so the checkpoint can store both networks.
+        fn supports_centralized_critic(&self) -> bool {
+            false
+        }
+
         /// Validates that this policy architecture is compatible with `layout` before allocation/JIT.
-        fn validate_layout(&self, _layout: &crate::env::EnvLayout) -> Result<()> {
+        fn validate_layout(&self, layout: &crate::env::EnvLayout) -> Result<()> {
+            if layout.critic_obs_dim != 0 && !self.supports_centralized_critic() {
+                return Err(Error::Config(
+                    "policy does not support centralized critic observations".into(),
+                ));
+            }
+            if !layout.action_branches.is_empty() && !self.supports_multi_discrete_actions() {
+                return Err(Error::Config(
+                    "policy does not support multi-discrete actions".into(),
+                ));
+            }
+            if layout.continuous_dims != 0 && !self.supports_continuous_actions() {
+                return Err(Error::Config(
+                    "policy does not support continuous actions".into(),
+                ));
+            }
             Ok(())
+        }
+
+        /// Optional training-only critic weights for the selected policy's warm start.
+        fn initial_critic_weights(&self, _policy_index: usize) -> Option<&PolicyWeights> {
+            None
         }
 
         /// Constructs a policy specification pre-loaded from saved [`PolicyWeights`] (used by
@@ -250,6 +300,15 @@ mod gpu {
             stream: &Arc<CudaStream>,
             spec: PolicyBuildSpec,
         ) -> Result<Self::State<A>>;
+
+        /// Builds a frozen policy for inference and export. Override to omit learner state.
+        fn build_frozen<A: Elem>(
+            &self,
+            stream: &Arc<CudaStream>,
+            spec: PolicyBuildSpec,
+        ) -> Result<Self::State<A>> {
+            self.build(stream, spec)
+        }
     }
 
     /// Device-resident policy state recorded into [`crate::ppo::Ppo`]'s CUDA graphs.

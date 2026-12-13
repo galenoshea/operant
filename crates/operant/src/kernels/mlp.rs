@@ -31,30 +31,48 @@ mod mlp_k {
         const BM: i32,
         const H: i32,
         const O: i32,
+        const FINAL: bool,
     >(
         dec_out: &mut Tensor<f32, { [BM, 16] }>,
         obs: &Tensor<f32, { [-1, O] }>,
+        term: &Tensor<f32, { [-1, 1] }>,
+        trunc: &Tensor<f32, { [-1, 1] }>,
         w1: &Tensor<E, { [O, H] }>,
         w2: &Tensor<E, { [H, H] }>,
         w3: &Tensor<E, { [H, 16] }>,
         row_b0: i32,
     ) {
         let pid: (i32, i32, i32) = get_tile_block_id();
-        let o_f: Tile<f32, { [BM, O] }> = obs.partition(shape![BM, O]).load([row_b0 + pid.0, 0i32]);
-        let o_e: Tile<E, { [BM, O] }> = convert_tile(o_f);
-        let w1_t: Tile<E, { [O, H] }> = w1.partition(shape![O, H]).load([0i32, 0i32]);
-        let w2_t: Tile<E, { [H, H] }> = w2.partition(shape![H, H]).load([0i32, 0i32]);
-        let w3_t: Tile<E, { [H, 16] }> = w3.partition(shape![H, 16]).load([0i32, 0i32]);
-        let zh: Tile<f32, { [BM, H] }> = constant(0.0f32, shape![BM, H]);
-        let oneh: Tile<f32, { [BM, H] }> = constant(1.0f32, shape![BM, H]);
-        let nlh: Tile<f32, { [BM, H] }> = constant(-1.442_695f32, shape![BM, H]);
-        let zd: Tile<f32, { [BM, 16] }> = constant(0.0f32, shape![BM, 16]);
+        let active: bool = if FINAL {
+            let flags = shape![BM, 1];
+            let term = term.partition(flags).load([row_b0 + pid.0, 0i32]);
+            let trunc = trunc.partition(flags).load([row_b0 + pid.0, 0i32]);
+            let cutoff = trunc - term;
+            let cutoff_rows: Tile<f32, { [BM] }> = cutoff.reshape(shape![BM]);
+            let active: Tile<f32, { [] }> = reduce_max(cutoff_rows, 0i32);
+            let active: f32 = tile_to_scalar(active);
+            active > 0.0f32
+        } else {
+            true
+        };
+        if active {
+            let o_f: Tile<f32, { [BM, O] }> =
+                obs.partition(shape![BM, O]).load([row_b0 + pid.0, 0i32]);
+            let o_e: Tile<E, { [BM, O] }> = convert_tile(o_f);
+            let w1_t: Tile<E, { [O, H] }> = w1.partition(shape![O, H]).load([0i32, 0i32]);
+            let w2_t: Tile<E, { [H, H] }> = w2.partition(shape![H, H]).load([0i32, 0i32]);
+            let w3_t: Tile<E, { [H, 16] }> = w3.partition(shape![H, 16]).load([0i32, 0i32]);
+            let zh: Tile<f32, { [BM, H] }> = constant(0.0f32, shape![BM, H]);
+            let oneh: Tile<f32, { [BM, H] }> = constant(1.0f32, shape![BM, H]);
+            let nlh: Tile<f32, { [BM, H] }> = constant(-1.442_695f32, shape![BM, H]);
+            let zd: Tile<f32, { [BM, 16] }> = constant(0.0f32, shape![BM, 16]);
 
-        let z1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, O>(o_e, w1_t, zh);
-        let a1: Tile<E, { [BM, H] }> = convert_tile(z1 / (oneh + exp2(z1 * nlh, ftz::Enabled)));
-        let z2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(a1, w2_t, zh);
-        let a2: Tile<E, { [BM, H] }> = convert_tile(z2 / (oneh + exp2(z2 * nlh, ftz::Enabled)));
-        dec_out.store(mma_acc::<E, TF32, BM, 16, H>(a2, w3_t, zd));
+            let z1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, O>(o_e, w1_t, zh);
+            let a1: Tile<E, { [BM, H] }> = convert_tile(z1 / (oneh + exp2(z1 * nlh, ftz::Enabled)));
+            let z2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(a1, w2_t, zh);
+            let a2: Tile<E, { [BM, H] }> = convert_tile(z2 / (oneh + exp2(z2 * nlh, ftz::Enabled)));
+            dec_out.store(mma_acc::<E, TF32, BM, 16, H>(a2, w3_t, zd));
+        }
     }
 
     /// Fused 2-layer SiLU MLP forward (`grid = (NB, 1, 1)`, `R = min(TB, 128)`, `NR = TB / R`).

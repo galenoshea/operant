@@ -1,12 +1,15 @@
 //! End-to-end verification of both `bf16` and `f32` CUDA PPO paths (sync solve, exported host policy,
 //! async overlap, and `CH = 64` minibatch tiling).
+#[path = "support/cuda.rs"]
+mod cuda;
+
+use operant::CudaContext;
 use operant::policy::HostPolicy;
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
-use operant::{CudaContext, is_cuda_available};
 use operant_envs::{CartPole, cartpole_step};
 
 fn assert_sync_solves_cartpole(precision: Precision) {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("assert_sync_solves_cartpole") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");
@@ -65,7 +68,7 @@ fn assert_sync_solves_cartpole(precision: Precision) {
 }
 
 fn assert_async_small_mb(precision: Precision) {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("assert_async_small_mb") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");
@@ -117,4 +120,58 @@ fn bf16_async_and_small_minibatch_tiling_work() {
 #[test]
 fn fp32_async_and_small_minibatch_tiling_work() {
     assert_async_small_mb(Precision::Fp32);
+}
+
+#[test]
+fn cartpole_timeout_values_use_the_live_recurrent_history() {
+    if !cuda::gpu_available("cartpole_timeout_values_use_the_live_recurrent_history") {
+        return;
+    }
+    use operant::env::EnvHarness;
+    use operant::prelude::{HostPolicy, MinGru};
+
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let cfg = PpoConfig {
+        agents: 256,
+        horizon: 16,
+        lr: 0.0,
+        ..PpoConfig::default()
+    }
+    .with_minibatch_agents(256);
+    let start = [0.65, 0.2, 0.12, 0.6];
+    let mut state = vec![0.0; cfg.agents * 16];
+    for slot in state.as_chunks_mut::<16>().0 {
+        slot[..4].copy_from_slice(&start);
+        slot[4] = 199.0;
+    }
+    let env = CartPole::from_state(&stream, &state).unwrap();
+    let mut ppo = Ppo::with_policy(&stream, cfg, env, MinGru::default()).unwrap();
+    let weights = ppo.policy_weights(0).unwrap();
+    ppo.iterate().unwrap();
+    let [_, aux, _, _] = ppo.debug_rollout().unwrap();
+    let action = aux[0];
+    assert_eq!(aux[4 * 8 + 5], 1.0);
+    let env = CartPole::from_state(&stream, &state).unwrap();
+    let mut harness = EnvHarness::new(stream, env).unwrap();
+    let transition = harness.step(&vec![action; cfg.agents]).unwrap();
+    let final_obs = &transition.final_obs.as_ref().unwrap()[..4];
+    let (cpu_final, failed) = cartpole_step(start, action as u32);
+    assert!(!failed);
+    for (actual, expected) in final_obs.iter().zip(cpu_final) {
+        assert!((actual - expected).abs() < 2e-6);
+    }
+    assert!((transition.obs_row(0)[0] - final_obs[0]).abs() > 0.5);
+
+    let mut policy = HostPolicy::new(weights);
+    policy.forward_into(&state[..4], &mut [], true);
+    let expected = policy.forward_into(final_obs, &mut [], false);
+    let value_with_reset_history = policy.forward_into(final_obs, &mut [], true);
+    assert!((expected - value_with_reset_history).abs() > 1e-4);
+    assert!(
+        (aux[6] - expected).abs() < 5e-4,
+        "GPU {}, CPU {expected}",
+        aux[6]
+    );
+    let next = policy.forward_into(transition.obs_row(0), &mut [], true);
+    assert!((aux[4 * 8 + 2] - next).abs() < 5e-4);
 }

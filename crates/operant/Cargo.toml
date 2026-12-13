@@ -1,6 +1,7 @@
 [package]
 name = "operant"
 description = "GPU-resident reinforcement learning in pure Rust: cuTile kernels, CUDA-graph PPO, GPU environments."
+publish = false
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

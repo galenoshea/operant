@@ -104,16 +104,27 @@ pub struct StepIo<'a> {
     pub layout: EnvLayout,
     /// `[N, obs_stride]` (`obs_stride = obs_dim.next_power_of_two().max(16)`); columns `obs_dim..obs_stride` stay `0.0`.
     pub obs: &'a mut GpuTensor<f32>,
-    /// `[N, 1]`; discrete action index (`0.0..(n_actions - 1) as f32`) sampled by the policy.
+    /// Optional `[N, layout.critic_obs_stride()]` centralized observations, in actor slot order.
+    /// Write these alongside `obs` during reset and step. Keep padding zero.
+    pub critic_obs: Option<&'a mut GpuTensor<f32>>,
+    /// Pre-reset actor observations on timeout. Shape and padding match `obs`.
+    /// Present for exact time-limit bootstrapping with a local critic.
+    pub final_obs: Option<&'a mut GpuTensor<f32>>,
+    /// Pre-reset centralized critic observations on timeout. Shape and padding match `critic_obs`.
+    pub final_critic_obs: Option<&'a mut GpuTensor<f32>>,
+    /// `[N, layout.action_stride()]`. For discrete actions, the only column is the sampled index.
+    /// Multi-discrete rows contain one zero-based index per branch. Continuous components are
+    /// in `[-1, 1]`. Unused columns are zero padding.
     pub actions: &'a GpuTensor<f32>,
     /// `[N, 1]`; reward for the step just taken.
     pub rewards: &'a mut GpuTensor<f32>,
     /// `[N, 1]`; `1.0` on true terminal (resets recurrent state + episode), `0.0` otherwise.
     pub terminated: &'a mut GpuTensor<f32>,
-    /// `[N, 1]`; `1.0` on time-limit cutoff (resets recurrent state + episode, bootstraps from `V(s_t)`), `0.0` otherwise.
+    /// `[N, 1]`; `1.0` on time-limit cutoff (resets recurrent state and episode), `0.0` otherwise.
     pub truncated: &'a mut GpuTensor<f32>,
     /// `[N, ROW]`; `1.0` = legal action, `0.0` = illegal (columns `0..n_actions`, at least one `1.0` per row).
-    /// Preset to all-ones by the trainer; unmasked envs can ignore it.
+    /// Multi-discrete masks concatenate the branch masks in logit order. Keep at least one choice
+    /// legal in each branch. Preset to all-ones by the trainer; unmasked envs can ignore it.
     pub mask: &'a mut GpuTensor<f32>,
     /// Optional `[N, metric_stride]` per-step custom GPU metrics (`Some` iff `spec.metric_specs` is non-empty).
     pub metrics: Option<&'a mut GpuTensor<f32>>,
@@ -124,6 +135,7 @@ impl StepIo<'_> {
     pub fn validate(&self) -> core::result::Result<(), DeviceError> {
         let slots = self.layout.num_envs as i32;
         let obs_stride = self.layout.obs_stride as i32;
+        let action_stride = self.layout.action_stride() as i32;
         let checks = [
             (
                 "obs",
@@ -136,8 +148,8 @@ impl StepIo<'_> {
                 "actions",
                 self.actions.shape(),
                 self.actions.strides(),
-                [slots, 1],
-                [1, 1],
+                [slots, action_stride],
+                [action_stride, 1],
             ),
             (
                 "rewards",
@@ -175,6 +187,52 @@ impl StepIo<'_> {
                 )));
             }
         }
+        let critic_stride = self.layout.critic_obs_stride() as i32;
+        match self.critic_obs.as_ref() {
+            None if critic_stride == 0 => {}
+            Some(obs)
+                if critic_stride != 0
+                    && obs.shape() == [slots, critic_stride]
+                    && obs.strides() == [critic_stride, 1] => {}
+            _ => {
+                return Err(DeviceError::Launch(format!(
+                    "critic_obs must be absent or match the declared contiguous layout [{slots}, {critic_stride}]"
+                )));
+            }
+        }
+        for (name, buffer, stride) in [
+            (
+                "final_obs",
+                self.final_obs.as_deref(),
+                if self.layout.uses_final_observations && critic_stride == 0 {
+                    obs_stride
+                } else {
+                    0
+                },
+            ),
+            (
+                "final_critic_obs",
+                self.final_critic_obs.as_deref(),
+                if self.layout.uses_final_observations {
+                    critic_stride
+                } else {
+                    0
+                },
+            ),
+        ] {
+            match buffer {
+                None if stride == 0 => {}
+                Some(obs)
+                    if stride != 0
+                        && obs.shape() == [slots, stride]
+                        && obs.strides() == [stride, 1] => {}
+                _ => {
+                    return Err(DeviceError::Launch(format!(
+                        "{name} must match the declared final observation layout [{slots}, {stride}]"
+                    )));
+                }
+            }
+        }
         if let Some(metrics) = &self.metrics {
             let s = metrics.shape();
             let valid_cols = s.len() == 2
@@ -207,9 +265,8 @@ impl StepIo<'_> {
 /// - **Time-limit / external truncation (`truncated = 1.0`, `terminated = 0.0`)**: the episode was cut off cleanly
 ///   (e.g. step limit or sibling-agent finish). Because auto-reset overwrites `io.obs` with the *next* episode's
 ///   initial observation, PPO resets recurrent state, cuts the GAE trace, and bootstraps the truncated transition
-///   from the pre-action value estimate `V(s_t)` (a zero-overhead one-step approximation to `V(s_{t+1}^{final})`
-///   that avoids contaminating the value target with the next episode's reset state or running a second full-batch
-///   forward pass inside the captured CUDA graph).
+///   from the final successor. Opt in with [`EnvSpec::final_observations`] and write the successor
+///   before resetting the simulator. Without this opt-in, PPO uses the pre-action estimate `V(s_t)`.
 pub trait Env {
     /// Declarative specification of this environment's slots, observation/action space, metrics, tags, and roles.
     /// Called once during trainer / harness construction.

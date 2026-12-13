@@ -5,7 +5,7 @@
 
 use crate::{Error, Result};
 
-/// Maximum number of custom GPU environment metric channels supported per [`crate::env::Env`].
+/// Maximum number of custom metric channels per GPU environment.
 pub const MAX_METRICS: usize = 16;
 
 /// Returns the power-of-two padded column width (`0`, `1`, `2`, `4`, `8`, or `16`) for `count`

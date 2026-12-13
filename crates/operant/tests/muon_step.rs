@@ -1,9 +1,12 @@
 //! Host `f64` reference check of `reduce_all_grads` + `muon_step_all` (global gradient norm clip,
 //! Nesterov momentum, 5-step polar-express Newton-Schulz, zero-padded regions, and `bf16` shadow refresh).
+#[path = "support/cuda.rs"]
+mod cuda;
+
 use cutile::core::bf16;
 use cutile::prelude::*;
 use operant::kernels::{muon_step_all, reduce_all_grads};
-use operant::{CudaContext, is_cuda_available, tensor_from_host, tensor_to_host, zeros};
+use operant::{CudaContext, tensor_from_host, tensor_to_host, zeros};
 
 const H: usize = 32;
 const CH: usize = 64;
@@ -300,7 +303,7 @@ fn check_muon<E: cuda_core::DType + cuda_core::DeviceCopy + Send>(
 
 #[test]
 fn muon_f32_matches_host_reference() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("muon_f32_matches_host_reference") {
         return;
     }
     check_muon::<f32>("f32", "true", 2e-3, |_, _| {});
@@ -308,7 +311,7 @@ fn muon_f32_matches_host_reference() {
 
 #[test]
 fn muon_bf16_matches_host_reference_and_updates_shadow() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("muon_bf16_matches_host_reference_and_updates_shadow") {
         return;
     }
     check_muon::<bf16>("bf16", "false", 1.5e-2, |sh, w| {

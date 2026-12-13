@@ -17,6 +17,10 @@ pub struct StepSnapshot {
     pub layout: EnvLayout,
     /// Flattened observations `[num_envs * obs_stride]`.
     pub obs: Vec<f32>,
+    /// Optional flattened centralized observations, aligned with the actor slots.
+    pub critic_obs: Option<Vec<f32>>,
+    /// Pre-reset observations for truncated slots, in the actor or centralized critic layout.
+    pub final_obs: Option<Vec<f32>>,
     /// Per-slot rewards `[num_envs]`.
     pub rewards: Vec<f32>,
     /// Per-slot true terminal flags `[num_envs]` (`0.0` or `1.0`).
@@ -68,6 +72,8 @@ pub struct EnvHarness<E: Env> {
     layout: EnvLayout,
     env: E,
     obs: GpuTensor<f32>,
+    critic_obs: Option<GpuTensor<f32>>,
+    final_obs: Option<GpuTensor<f32>>,
     actions: GpuTensor<f32>,
     rewards: GpuTensor<f32>,
     terminated: GpuTensor<f32>,
@@ -88,7 +94,26 @@ impl<E: Env> EnvHarness<E> {
         let reward_table = RewardWeightTable::from_spec(&env_spec, layout)?;
         let n = layout.num_envs;
         let mut obs = zeros::<f32>(&stream, &[n, layout.obs_stride])?;
-        let actions = zeros::<f32>(&stream, &[n, 1])?;
+        let mut critic_obs = (layout.critic_obs_dim != 0)
+            .then(|| zeros::<f32>(&stream, &[n, layout.critic_obs_stride()]))
+            .transpose()?;
+        let mut final_obs = layout
+            .uses_final_observations
+            .then(|| {
+                zeros::<f32>(
+                    &stream,
+                    &[
+                        n,
+                        if layout.critic_obs_dim == 0 {
+                            layout.obs_stride
+                        } else {
+                            layout.critic_obs_stride()
+                        },
+                    ],
+                )
+            })
+            .transpose()?;
+        let actions = zeros::<f32>(&stream, &[n, layout.action_stride()])?;
         let mut rewards = zeros::<f32>(&stream, &[n, 1])?;
         let mut terminated = zeros::<f32>(&stream, &[n, 1])?;
         let mut truncated = zeros::<f32>(&stream, &[n, 1])?;
@@ -108,9 +133,17 @@ impl<E: Env> EnvHarness<E> {
         };
 
         {
+            let (final_obs, final_critic_obs) = if layout.critic_obs_dim == 0 {
+                (final_obs.as_mut(), None)
+            } else {
+                (None, final_obs.as_mut())
+            };
             let mut io = StepIo {
                 layout,
                 obs: &mut obs,
+                critic_obs: critic_obs.as_mut(),
+                final_obs,
+                final_critic_obs,
                 actions: &actions,
                 rewards: &mut rewards,
                 terminated: &mut terminated,
@@ -126,9 +159,17 @@ impl<E: Env> EnvHarness<E> {
 
         let bm = 1usize << n.trailing_zeros().min(4);
         let step_graph = CudaGraph::scope(&stream, |scope| {
+            let (final_obs, final_critic_obs) = if layout.critic_obs_dim == 0 {
+                (final_obs.as_mut(), None)
+            } else {
+                (None, final_obs.as_mut())
+            };
             let mut io = StepIo {
                 layout,
                 obs: &mut obs,
+                critic_obs: critic_obs.as_mut(),
+                final_obs,
+                final_critic_obs,
                 actions: &actions,
                 rewards: &mut rewards,
                 terminated: &mut terminated,
@@ -149,6 +190,8 @@ impl<E: Env> EnvHarness<E> {
             layout,
             env,
             obs,
+            critic_obs,
+            final_obs,
             actions,
             rewards,
             terminated,
@@ -226,19 +269,64 @@ impl<E: Env> EnvHarness<E> {
         Ok(())
     }
 
-    /// Replays one step for `actions` (`len == num_envs`), synchronizes, and returns all outputs on host.
+    /// Replays one step for tightly packed actions (one index or one vector per slot),
+    /// synchronizes, and returns all outputs on host.
     pub fn step(&mut self, actions: &[f32]) -> Result<StepSnapshot> {
         let n = self.layout.num_envs;
-        if actions.len() != n {
+        let dims = self.layout.action_components();
+        let stride = self.layout.action_stride();
+        let expected = n * dims;
+        if actions.len() != expected {
             return Err(Error::Config(format!(
-                "EnvHarness::step expected {n} actions, got {}",
+                "EnvHarness::step expected {expected} action values, got {}",
                 actions.len()
             )));
         }
-        let act_stage = tensor_from_host(&self.stream, actions, &[n, 1])?;
+        if self.layout.continuous_dims != 0 && actions.iter().any(|a| !(-1.0..=1.0).contains(a)) {
+            return Err(Error::Config(
+                "continuous actions must be in [-1, 1]".into(),
+            ));
+        }
+        let branches = self.layout.action_branches;
+        if !branches.is_empty() {
+            for row in actions.chunks_exact(dims) {
+                if row.iter().zip(branches.sizes()).any(|(&action, size)| {
+                    action.fract() != 0.0 || !(0.0..size as f32).contains(&action)
+                }) {
+                    return Err(Error::Config(
+                        "multi-discrete action index outside its branch".into(),
+                    ));
+                }
+            }
+        }
+        let padded;
+        let actions = if dims == stride {
+            actions
+        } else {
+            let mut rows = vec![0.0; n * stride];
+            for (src, row) in actions
+                .chunks_exact(dims)
+                .zip(rows.chunks_exact_mut(stride))
+            {
+                row[..dims].copy_from_slice(src);
+            }
+            padded = rows;
+            &padded
+        };
+        let act_stage = tensor_from_host(&self.stream, actions, &[n, stride])?;
         copy_tensor_2d(&self.stream, &mut self.actions, &act_stage)?;
         self.step_graph.launch().sync_on(&self.stream)?;
         let obs = tensor_to_host(&self.obs, &self.stream)?;
+        let critic_obs = self
+            .critic_obs
+            .as_ref()
+            .map(|obs| tensor_to_host(obs, &self.stream))
+            .transpose()?;
+        let final_obs = self
+            .final_obs
+            .as_ref()
+            .map(|obs| tensor_to_host(obs, &self.stream))
+            .transpose()?;
         let rewards = tensor_to_host(&self.rewards, &self.stream)?;
         let terminated = tensor_to_host(&self.terminated, &self.stream)?;
         let truncated = tensor_to_host(&self.truncated, &self.stream)?;
@@ -251,6 +339,8 @@ impl<E: Env> EnvHarness<E> {
         Ok(StepSnapshot {
             layout: self.layout,
             obs,
+            critic_obs,
+            final_obs,
             rewards,
             terminated,
             truncated,

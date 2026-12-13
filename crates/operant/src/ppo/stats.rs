@@ -31,11 +31,12 @@ impl StatsReadback {
         agents: usize,
         use_per_slot: bool,
         metric_stride: usize,
+        discrete: bool,
     ) -> Result<Self> {
         let ctx = stream.context();
         Ok(Self {
             loss: PinnedHostBuffer::zeroed(ctx, trainable_count * ROW)?,
-            actions: PinnedHostBuffer::zeroed(ctx, agents)?,
+            actions: PinnedHostBuffer::zeroed(ctx, if discrete { agents } else { 0 })?,
             ep_m: PinnedHostBuffer::zeroed(ctx, if use_per_slot { 0 } else { 4 })?,
             pst: PinnedHostBuffer::zeroed(ctx, if use_per_slot { agents * 8 } else { 0 })?,
             metrics: PinnedHostBuffer::zeroed(
@@ -115,7 +116,7 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                 for (i, loss_m) in self.loss_m_list.iter().enumerate() {
                     enqueue_dtoh_pinned(&mut self.readback.loss, i * ROW, loss_m, &self.stream)?;
                 }
-                if self.iter_count > 0 {
+                if self.iter_count > 0 && self.n_actions != 0 {
                     enqueue_dtoh_pinned(&mut self.readback.actions, 0, &self.io.act, &self.stream)?;
                 }
                 if fast_path {
@@ -176,7 +177,7 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             0.0
         };
 
-        let action_dist = if self.iter_count > 0 {
+        let action_dist = if self.iter_count > 0 && self.n_actions != 0 {
             let mut counts = vec![0u64; self.n_actions];
             for &a_val in self.readback.actions.as_slice() {
                 let idx = a_val.round() as isize;

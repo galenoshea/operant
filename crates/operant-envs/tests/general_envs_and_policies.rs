@@ -1,12 +1,15 @@
 //! End-to-end verification of general `Env`s (`n_actions = 5`, dynamic action masks, `obs_dim = 20`),
 //! pluggable `Policy` models (`Mlp`, `MinGru::with_hidden(64)`), and configurable `horizon` / `update_epochs`.
+#[path = "support/cuda.rs"]
+mod cuda;
+
 use std::sync::Arc;
 
 use cutile::prelude::*;
 use operant::env::{Env, EnvSpec, ROW, Scope, StepIo};
 use operant::policy::{MinGru, Mlp};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
-use operant::{CudaContext, CudaStream, GpuTensor, Result, is_cuda_available, zeros};
+use operant::{CudaContext, CudaStream, GpuTensor, Result, zeros};
 use operant_envs::CartPole;
 
 const BM: usize = 16;
@@ -208,7 +211,7 @@ impl Env for MaskedBanditEnv {
 
 #[test]
 fn mlp_solves_cartpole_bf16_and_runs_async_horizon16_multi_epoch() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("mlp_solves_cartpole_bf16_and_runs_async_horizon16_multi_epoch") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");
@@ -273,7 +276,7 @@ fn mlp_solves_cartpole_bf16_and_runs_async_horizon16_multi_epoch() {
 
 #[test]
 fn mingru_hidden64_and_horizon64_solve_cartpole() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("mingru_hidden64_and_horizon64_solve_cartpole") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");
@@ -309,7 +312,7 @@ fn mingru_hidden64_and_horizon64_solve_cartpole() {
 
 #[test]
 fn masked_5_action_20_obs_env_trains_with_mingru_and_mlp() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("masked_5_action_20_obs_env_trains_with_mingru_and_mlp") {
         return;
     }
     let ctx = CudaContext::new(0).expect("ctx");

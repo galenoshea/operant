@@ -3,7 +3,7 @@
 //!
 //! Built-in policies: [`MinGru`] (2-layer recurrent MinGRU, default `hidden = 32`) and [`crate::policy::Mlp`] (2-layer feedforward
 //! SiLU MLP), both trained with Muon and a cosine learning-rate schedule. Users can also implement [`Policy`] for
-//! custom cuTile models while reusing rollout collection, categorical sampling, GAE, PPO loss, and sync/async
+//! custom cuTile models while reusing rollout collection, action sampling, GAE, PPO loss, and sync/async
 //! CUDA graph execution.
 //!
 //! Modes: strict on-policy execution ([`Execution::Sync`]) or a double-buffered rollout overlapped with the
@@ -16,6 +16,7 @@
 mod builder;
 mod capture;
 mod config;
+mod critic;
 mod stats;
 
 use core::marker::PhantomData;
@@ -31,7 +32,7 @@ use self::capture::{CaptureEnv, ExecMode, MetricAccum, Retained, StepTensors, ca
 use self::config::{B_BLK, Hyper, PolicySlice};
 pub use self::config::{Execution, PpoConfig, Precision};
 use self::stats::StatsReadback;
-use crate::env::{Env, EnvLayout, EnvSpec, ROW, RewardWeightTable};
+use crate::env::{Env, EnvLayout, EnvSpec, ROW, RewardWeightTable, RoleRange};
 use crate::kernels::{ep_totals_f64, loss_sums};
 pub use crate::metrics::{
     EpisodeStats, MetricAgg, MetricSpec, MetricValue, PpoStats, SlotTag, TagAxisStats,
@@ -39,6 +40,25 @@ pub use crate::metrics::{
 };
 use crate::policy::{MinGru, Policy, PolicyWeights};
 use crate::{CudaStream, Error, GpuTensor, Result, tensor_from_host, zeros};
+
+fn validate_policy_layout<M: Policy>(policy: &M, layout: &EnvLayout) -> Result<()> {
+    if layout.continuous_dims != 0 && !policy.supports_continuous_actions() {
+        return Err(Error::Config(
+            "policy has not opted into the continuous action decoder".into(),
+        ));
+    }
+    if !layout.action_branches.is_empty() && !policy.supports_multi_discrete_actions() {
+        return Err(Error::Config(
+            "policy has not opted into the multi-discrete action decoder".into(),
+        ));
+    }
+    if layout.critic_obs_dim != 0 && !policy.supports_centralized_critic() {
+        return Err(Error::Config(
+            "centralized critic observations require Mlp or a policy that opts into MLP-compatible critic checkpoints".into(),
+        ));
+    }
+    policy.validate_layout(layout)
+}
 
 /// GPU PPO trainer generic over an [`Env`] and [`Policy`] (defaults to [`MinGru`]).
 ///
@@ -68,6 +88,8 @@ pub struct Ppo<E: Env, M: Policy = MinGru> {
     metric_specs: Vec<MetricSpec>,
     slot_tags: Vec<SlotTag>,
     policy_names: Vec<String>,
+    roles: Vec<RoleRange>,
+    policy_slices: Vec<PolicySlice>,
     action_names: Vec<String>,
     n_actions: usize,
     total_epochs: f32,
@@ -118,7 +140,7 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                 layout.num_envs, cfg.agents
             )));
         }
-        policy.validate_layout(&layout)?;
+        validate_policy_layout(&policy, &layout)?;
         let slices = vec![PolicySlice {
             name: "policy".into(),
             offset: 0,
@@ -139,13 +161,23 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         slices: Vec<PolicySlice>,
         policy_specs: &[M],
     ) -> Result<Self> {
+        for (index, (slice, policy)) in slices.iter().zip(policy_specs).enumerate() {
+            if !slice.frozen {
+                critic::validate_warm_start(layout, policy.initial_critic_weights(index))?;
+            }
+        }
         let (obs_dim, obs_stride, n_act) = (layout.obs_dim, layout.obs_stride, layout.n_actions);
         let (a, mb, t) = (cfg.agents, cfg.mb_agents(), cfg.horizon);
 
         let reward_table = RewardWeightTable::from_spec(&env_spec, layout)?;
         let metric_specs = env_spec.metric_specs;
         let mut slot_tags = env_spec.slot_tags;
-        let action_names = env_spec.action_names;
+        let scalar_discrete = n_act != 0 && layout.action_branches.is_empty();
+        let action_names = if scalar_discrete {
+            env_spec.action_names
+        } else {
+            Vec::new()
+        };
         let policy_names: Vec<String> = slices.iter().map(|s| s.name.clone()).collect();
         let num_policies = slices.len();
         let trainable_count = slices.iter().filter(|s| !s.frozen).count();
@@ -171,7 +203,12 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             tc: t / 4,
             obs_dim,
             obs_stride,
+            critic_obs_dim: layout.critic_obs_dim,
+            critic_obs_stride: layout.critic_obs_stride(),
             n_actions: n_act,
+            action_branches: layout.action_branches,
+            continuous_dims: layout.continuous_dims,
+            action_stride: layout.action_stride(),
             uses_action_mask,
             use_cat: n_act != 2 || uses_action_mask,
             total_epochs,
@@ -213,7 +250,30 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         let mut io = StepTensors {
             layout,
             obs: zeros(stream, &[a, obs_stride])?,
-            act: zeros(stream, &[a, 1])?,
+            critic_obs: (layout.critic_obs_dim != 0)
+                .then(|| zeros(stream, &[a, layout.critic_obs_stride()]))
+                .transpose()?,
+            final_obs: layout
+                .uses_final_observations
+                .then(|| {
+                    zeros(
+                        stream,
+                        &[
+                            a,
+                            if layout.critic_obs_dim == 0 {
+                                obs_stride
+                            } else {
+                                layout.critic_obs_stride()
+                            },
+                        ],
+                    )
+                })
+                .transpose()?,
+            no_reset: layout
+                .uses_final_observations
+                .then(|| zeros(stream, &[a, 1]))
+                .transpose()?,
+            act: zeros(stream, &[a, layout.action_stride()])?,
             rew: zeros(stream, &[a, 1])?,
             term: zeros(stream, &[a, 1])?,
             trunc: zeros(stream, &[a, 1])?,
@@ -268,7 +328,14 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         };
 
         let use_per_slot = !slot_tags.is_empty() || !metric_specs.is_empty() || num_policies > 1;
-        let readback = StatsReadback::new(stream, trainable_count, a, use_per_slot, m_stride)?;
+        let readback = StatsReadback::new(
+            stream,
+            trainable_count,
+            a,
+            use_per_slot,
+            m_stride,
+            scalar_discrete,
+        )?;
         let prev_slot_ep = if use_per_slot {
             vec![[0.0; 3]; a]
         } else {
@@ -302,8 +369,10 @@ impl<E: Env, M: Policy> Ppo<E, M> {
             metric_specs,
             slot_tags,
             policy_names,
+            roles: env_spec.roles,
+            policy_slices: hp.slices,
             action_names,
-            n_actions: n_act,
+            n_actions: if scalar_discrete { n_act } else { 0 },
             total_epochs,
             iter_count: 0,
             last_read_iter: 0,
@@ -317,6 +386,46 @@ impl<E: Env, M: Policy> Ppo<E, M> {
     #[must_use]
     pub const fn config(&self) -> PpoConfig {
         self.cfg
+    }
+
+    /// Returns the validated environment layout used by the trainer.
+    #[must_use]
+    pub const fn env_layout(&self) -> EnvLayout {
+        self.io.layout
+    }
+
+    /// Returns the declared role ranges in slot order as supplied in the environment specification.
+    #[must_use]
+    pub fn roles(&self) -> &[RoleRange] {
+        &self.roles
+    }
+
+    /// Iterates over policy names, their slot ranges, and whether they are frozen.
+    pub fn policy_assignments(
+        &self,
+    ) -> impl Iterator<Item = (&str, core::ops::Range<usize>, bool)> {
+        self.policy_slices.iter().map(|policy| {
+            (
+                policy.name.as_str(),
+                policy.offset..policy.offset + policy.count,
+                policy.frozen,
+            )
+        })
+    }
+
+    /// Returns the current reward coefficients for one slot, in metric order.
+    ///
+    /// When reward terms are enabled, any declared metric can receive a weight at runtime.
+    pub fn reward_terms(&self, slot: usize) -> impl Iterator<Item = (&str, f32)> {
+        let row = self
+            .reward_table
+            .as_ref()
+            .and_then(|table| table.row(slot))
+            .unwrap_or(&[]);
+        self.metric_specs
+            .iter()
+            .zip(row)
+            .map(|(metric, &weight)| (metric.name, weight))
     }
 
     /// Borrows the owned environment.

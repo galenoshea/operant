@@ -5,11 +5,20 @@
 //! (TUI / console + JSONL + HTML), `operant::runner::run_ppo`, and [`operant::policy::PolicySet`]
 //! checkpointing in one reusable entry point.
 
+#[cfg(feature = "cuda")]
+mod artifacts;
+#[cfg(feature = "cuda")]
+use artifacts::RunArtifacts;
+#[cfg(feature = "cuda")]
+pub use artifacts::RunMetadata;
+
 #[cfg(feature = "tui")]
 use crate::tui::TuiContext;
 
 /// Unified status & cancellation handle backed by either the live TUI or headless stderr.
 pub struct RunContext<'a> {
+    #[cfg(feature = "cuda")]
+    artifacts: Option<&'a RunArtifacts>,
     #[cfg(feature = "tui")]
     tui: Option<&'a TuiContext>,
     #[cfg(not(feature = "tui"))]
@@ -21,6 +30,8 @@ impl<'a> RunContext<'a> {
     #[must_use]
     pub const fn headless() -> Self {
         Self {
+            #[cfg(feature = "cuda")]
+            artifacts: None,
             #[cfg(feature = "tui")]
             tui: None,
             #[cfg(not(feature = "tui"))]
@@ -32,7 +43,11 @@ impl<'a> RunContext<'a> {
     #[cfg(feature = "tui")]
     #[must_use]
     pub const fn from_tui(tui: &'a TuiContext) -> Self {
-        Self { tui: Some(tui) }
+        Self {
+            tui: Some(tui),
+            #[cfg(feature = "cuda")]
+            artifacts: None,
+        }
     }
 
     /// Updates the startup / phase status message.
@@ -68,6 +83,29 @@ impl<'a> RunContext<'a> {
         eprintln!("{msg}");
     }
 
+    /// Logs an application-defined, non-secret curriculum change. With logging disabled this
+    /// succeeds without writing. Pass the current sample's iteration and total steps.
+    #[cfg(feature = "cuda")]
+    pub fn record_curriculum(
+        &self,
+        iter: usize,
+        total_steps: u64,
+        parameter: &str,
+        value: &str,
+    ) -> operant::Result<()> {
+        if let Some(artifacts) = self.artifacts {
+            artifacts.event(
+                iter,
+                total_steps,
+                "curriculum",
+                serde_json::json!({
+                    "parameter": parameter, "value": value,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Returns `true` when the user requested a graceful stop (e.g. pressing `q` in the TUI).
     #[must_use]
     pub fn should_stop(&self) -> bool {
@@ -80,7 +118,11 @@ impl<'a> RunContext<'a> {
 }
 
 #[cfg(feature = "cuda")]
+mod evaluation_worker;
+
+#[cfg(feature = "cuda")]
 mod cuda_session {
+    use std::num::NonZeroUsize;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Instant;
@@ -92,12 +134,16 @@ mod cuda_session {
     use operant::runner::{RunControl, RunSummary, RunnerConfig, SampleCadence, run_ppo};
     use operant::{CudaContext, CudaStream, Result, enable_jit_cache};
 
-    use super::RunContext;
-    use crate::sinks::{ConsoleReporter, FileLogs, JsonlWriter, MultiSink, RunSink};
+    use super::artifacts::{self, LogLocation, RunArtifacts};
+    use super::evaluation_worker::{Evaluated, EvaluationSetup, EvaluationWorker};
+    use super::{RunContext, RunMetadata};
+    use crate::evaluation::{EvaluationReport, PolicySnapshot};
+    use crate::sinks::{ConsoleReporter, FileLogs, MultiSink, RunSink};
     #[cfg(feature = "tui")]
     use crate::tui::{TuiConfig, TuiContext};
 
     type BestScorer = Box<dyn FnMut(&PpoStats) -> Option<f32> + Send>;
+    type EvaluationScorer = Box<dyn FnMut(&EvaluationReport) -> Option<f32> + Send>;
     type StopHook = Box<dyn FnMut(&PpoStats) -> bool + Send>;
 
     /// Context passed to environment and trainer factories inside [`Session`].
@@ -119,8 +165,14 @@ mod cuda_session {
         pub weights: Option<Vec<PolicyWeights>>,
         /// Loop timing, step counts, throughput, and stop reason.
         pub summary: RunSummary,
-        /// Highest observed score (from `best_by`, defaulting to `ep.mean_return`).
+        /// Highest checkpoint-selection score, if best-checkpoint selection was enabled.
         pub best_score: Option<f32>,
+        /// Completed independent evaluations in snapshot order, including the final snapshot.
+        pub evaluations: Vec<EvaluationReport>,
+        /// Periodic evaluations skipped or coalesced while training advanced.
+        pub skipped_evaluations: usize,
+        /// Directory containing run artifacts, when logging is enabled.
+        pub run_dir: Option<PathBuf>,
         /// Human-readable one-line completion summary.
         pub summary_line: String,
     }
@@ -135,12 +187,15 @@ mod cuda_session {
         subtitle: String,
         compile_msg: String,
         use_tui: bool,
-        log_dir: Option<PathBuf>,
+        log_dir: Option<LogLocation>,
+        run_metadata: RunMetadata,
         cadence: SampleCadence,
         checkpoint: Option<PathBuf>,
         save_every: Option<usize>,
         keep_best: bool,
         best_scorer: Option<BestScorer>,
+        evaluation: Option<EvaluationSetup>,
+        evaluation_scorer: Option<EvaluationScorer>,
         stop_hook: Option<StopHook>,
         startup_notes: Vec<String>,
         console_max_tag_metrics: usize,
@@ -152,7 +207,7 @@ mod cuda_session {
             f.debug_struct("Session")
                 .field("title", &self.title)
                 .field("use_tui", &self.use_tui)
-                .field("log_dir", &self.log_dir)
+                .field("logging", &self.log_dir.is_some())
                 .field("cadence", &self.cadence)
                 .field("checkpoint", &self.checkpoint)
                 .field("save_every", &self.save_every)
@@ -172,11 +227,14 @@ mod cuda_session {
                 compile_msg: "Loading/compiling cuTile kernels & capturing CUDA graph...".into(),
                 use_tui: cfg!(feature = "tui"),
                 log_dir: None,
+                run_metadata: RunMetadata::default(),
                 cadence: SampleCadence::default(),
                 checkpoint: None,
                 save_every: None,
                 keep_best: false,
                 best_scorer: None,
+                evaluation: None,
+                evaluation_scorer: None,
                 stop_hook: None,
                 startup_notes: Vec::new(),
                 console_max_tag_metrics: 8,
@@ -195,11 +253,14 @@ mod cuda_session {
                 compile_msg: self.compile_msg,
                 use_tui: self.use_tui,
                 log_dir: self.log_dir,
+                run_metadata: self.run_metadata,
                 cadence: self.cadence,
                 checkpoint: self.checkpoint,
                 save_every: self.save_every,
                 keep_best: self.keep_best,
                 best_scorer: self.best_scorer,
+                evaluation: self.evaluation,
+                evaluation_scorer: self.evaluation_scorer,
                 stop_hook: self.stop_hook,
                 startup_notes: self.startup_notes,
                 console_max_tag_metrics: self.console_max_tag_metrics,
@@ -238,10 +299,26 @@ mod cuda_session {
             self
         }
 
-        /// Writes live-flushed `metrics.jsonl` into `dir` when `Some`.
+        /// Writes run artifacts to this exact directory when `Some`.
+        /// Existing artifacts are preserved and attempting to reuse the directory returns an error.
+        /// Use [`Self::log_runs_under`] to allocate a fresh directory per run.
         #[must_use]
         pub fn log_dir(mut self, dir: Option<impl Into<PathBuf>>) -> Self {
-            self.log_dir = dir.map(Into::into);
+            self.log_dir = dir.map(|dir| LogLocation::Exact(dir.into()));
+            self
+        }
+
+        /// Enables logging in a new per-run directory under `parent`.
+        #[must_use]
+        pub fn log_runs_under(mut self, parent: impl Into<PathBuf>) -> Self {
+            self.log_dir = Some(LogLocation::Parent(parent.into()));
+            self
+        }
+
+        /// Supplies application metadata for the run manifest.
+        #[must_use]
+        pub fn run_metadata(mut self, metadata: RunMetadata) -> Self {
+            self.run_metadata = metadata;
             self
         }
 
@@ -254,8 +331,7 @@ mod cuda_session {
 
         /// Saves trained policy checkpoint(s) to `path` on exit (and periodically / on best when enabled).
         ///
-        /// For multi-policy runs, sibling checkpoint filenames are derived automatically from
-        /// [`Ppo::policy_names`] (which come from [`operant::env::EnvSpec::roles`] / `PpoBuilder`).
+        /// Multi-policy runs save a bundle named by [`Ppo::policy_names`] at the requested path.
         #[must_use]
         pub fn checkpoint(mut self, path: impl Into<PathBuf>) -> Self {
             self.checkpoint = Some(path.into());
@@ -287,6 +363,40 @@ mod cuda_session {
         ) -> Self {
             self.keep_best = true;
             self.best_scorer = Some(Box::new(scorer));
+            self.evaluation_scorer = None;
+            self
+        }
+
+        /// Evaluates snapshots in the background and waits for the final evaluation before returning.
+        ///
+        /// When periodic checkpointing is active, evaluation runs at the first stats sample at
+        /// or after its interval. A busy evaluator keeps only the newest pending snapshot.
+        /// With `keep_best(true)`, mean evaluation return selects the checkpoint unless
+        /// `best_by` supplies a training-statistics score. Ties retain the earlier snapshot.
+        #[must_use]
+        pub fn evaluate_every(
+            mut self,
+            cadence: NonZeroUsize,
+            evaluator: impl FnMut(&PolicySnapshot) -> Result<EvaluationReport> + Send + 'static,
+        ) -> Self {
+            self.evaluation = Some(EvaluationSetup {
+                cadence,
+                run: Box::new(evaluator),
+            });
+            self
+        }
+
+        /// Selects the highest-scoring evaluation for the best checkpoint.
+        ///
+        /// Configure [`Self::evaluate_every`] to supply independent evaluation reports.
+        #[must_use]
+        pub fn best_by_evaluation(
+            mut self,
+            scorer: impl FnMut(&EvaluationReport) -> Option<f32> + Send + 'static,
+        ) -> Self {
+            self.keep_best = true;
+            self.best_scorer = None;
+            self.evaluation_scorer = Some(Box::new(scorer));
             self
         }
 
@@ -319,11 +429,14 @@ mod cuda_session {
                 compile_msg: self.compile_msg,
                 use_tui: self.use_tui,
                 log_dir: self.log_dir,
+                run_metadata: self.run_metadata,
                 cadence: self.cadence,
                 checkpoint: self.checkpoint,
                 save_every: self.save_every,
                 keep_best: self.keep_best,
                 best_scorer: self.best_scorer,
+                evaluation: self.evaluation,
+                evaluation_scorer: self.evaluation_scorer,
                 stop_hook: self.stop_hook,
                 startup_notes: self.startup_notes,
                 console_max_tag_metrics: self.console_max_tag_metrics,
@@ -402,6 +515,11 @@ mod cuda_session {
             #[cfg(not(feature = "tui"))]
             let ctx_ui = RunContext::headless();
 
+            if self.evaluation_scorer.is_some() && self.evaluation.is_none() {
+                return Err(operant::Error::Config(
+                    "best_by_evaluation requires evaluate_every".into(),
+                ));
+            }
             let _ = enable_jit_cache();
             let cuda = CudaContext::new(0)?;
             let gpu_name = cuda.name().unwrap_or_else(|_| "CUDA GPU".into());
@@ -415,7 +533,7 @@ mod cuda_session {
             ctx_ui.status(self.compile_msg);
             let t_setup = Instant::now();
             let mut ppo = build_ppo(&build_ctx)?;
-            ctx_ui.ready(gpu_name, t_setup.elapsed().as_secs_f64());
+            ctx_ui.ready(&gpu_name, t_setup.elapsed().as_secs_f64());
 
             for note in self.startup_notes {
                 ctx_ui.note(note);
@@ -439,13 +557,26 @@ mod cuda_session {
                     .with_max_tag_metrics(self.console_max_tag_metrics),
             );
 
-            if let Some(dir) = &self.log_dir {
-                let jsonl_path = dir.join("metrics.jsonl");
-                sink.push(FileLogs::start(JsonlWriter::create(&jsonl_path)?)?);
-                ctx_ui.note(format!("Logs: {}", jsonl_path.display()));
+            let log = self.log_dir.map(RunArtifacts::new).transpose()?;
+            let ctx_ui = RunContext {
+                artifacts: log.as_ref(),
+                ..ctx_ui
+            };
+            if let Some(log) = &log {
+                let manifest = artifacts::manifest(
+                    log,
+                    &ppo,
+                    &self.run_metadata,
+                    &gpu_name,
+                    build_ctx.seed,
+                    cfg.total_timesteps,
+                );
+                sink.push(FileLogs::start(log.initialize(&manifest)?)?);
+                ctx_ui.note(format!("Run artifacts: {}", log.dir.display()));
             }
-
-            let policy_names: Vec<String> = ppo.policy_names().to_vec();
+            let mut previous_rewards = log.as_ref().map(|_| artifacts::reward_weights(&ppo));
+            let steps_per_iteration = cfg.steps_per_iteration();
+            let policy_names: Arc<[String]> = ppo.policy_names().into();
             let label_refs: Vec<&str> = policy_names.iter().map(String::as_str).collect();
             let best_path = self
                 .checkpoint
@@ -453,19 +584,79 @@ mod cuda_session {
                 .map(|p| PolicySet::suffixed_path(p, "best"));
             let mut best_score: Option<f32> = None;
             let mut best_scorer = self.best_scorer;
+            let eval_period = self.evaluation.as_ref().map(|setup| setup.cadence.get());
+            let eval_selects_best = eval_period.is_some() && best_scorer.is_none();
+            let mut worker = self.evaluation.map(EvaluationWorker::start).transpose()?;
+            let mut evaluations = Vec::new();
+            let mut evaluation_best = None;
+            let mut evaluation_scorer = self.evaluation_scorer;
+            let mut last_eval_bucket = 0;
+            let mut on_evaluation = |done: Evaluated| -> Result<()> {
+                let evaluated_steps =
+                    (done.report.iteration as u64).saturating_mul(steps_per_iteration);
+                if let Some(log) = &log {
+                    log.evaluation(&done.snapshot, &done.report, evaluated_steps)?;
+                }
+                let score = match &mut evaluation_scorer {
+                    Some(score) => score(&done.report),
+                    None => done.report.mean_return(),
+                };
+                if eval_selects_best
+                    && self.keep_best
+                    && let Some(bp) = best_path.as_deref()
+                    && let Some(score) = score
+                    && score.is_finite()
+                    && evaluation_best.is_none_or(|best| score > best)
+                {
+                    PolicySet::save_labeled(bp, &done.snapshot.weights, &label_refs)?;
+                    if let Some(log) = &log {
+                        log.checkpoint(
+                            done.report.iteration,
+                            evaluated_steps,
+                            "best_evaluation",
+                            bp,
+                        )?;
+                    }
+                    evaluation_best = Some(score);
+                    ctx_ui.note(format!(
+                        "Best evaluation {score:+.2} at iter {} → {}",
+                        done.snapshot.iteration,
+                        bp.display()
+                    ));
+                }
+                evaluations.push(done.report);
+                Ok(())
+            };
             let mut stop_hook = self.stop_hook;
             let mut last_periodic_save = 0usize;
 
             let runner_cfg = RunnerConfig::from(&cfg)
                 .with_cadence(self.cadence)
-                .with_align_every(self.save_every);
+                .with_align_every(self.save_every.filter(|&n| n > 0).or(eval_period));
             let planned = runner_cfg.total_iters;
             let summary = run_ppo(
                 &mut ppo,
                 runner_cfg,
                 || ctx_ui.should_stop(),
                 |ppo, st| {
+                    if let (Some(worker), Some(period)) = (&mut worker, eval_period) {
+                        if let Some(done) = worker.poll()? {
+                            on_evaluation(done)?;
+                        }
+                        let bucket = st.iter / period;
+                        if bucket > last_eval_bucket {
+                            worker.skipped += bucket - last_eval_bucket - 1;
+                            last_eval_bucket = bucket;
+                            worker.offer(PolicySnapshot {
+                                iteration: st.iter,
+                                labels: policy_names.clone(),
+                                weights: ppo.all_policy_weights()?.into(),
+                            });
+                        }
+                        worker.dispatch()?;
+                    }
                     if self.keep_best
+                        && !eval_selects_best
                         && let Some(bp) = best_path.as_deref()
                     {
                         let score = match best_scorer.as_mut() {
@@ -479,6 +670,9 @@ mod cuda_session {
                             best_score = Some(s);
                             let all_w = ppo.all_policy_weights()?;
                             PolicySet::save_labeled(bp, &all_w, &label_refs)?;
+                            if let Some(log) = &log {
+                                log.checkpoint(st.iter, st.total_steps, "best_training", bp)?;
+                            }
                             ctx_ui.note(format!("Best {s:+.2} → {}", bp.display()));
                         }
                     }
@@ -492,6 +686,9 @@ mod cuda_session {
                         last_periodic_save = st.iter;
                         let all_w = ppo.all_policy_weights()?;
                         PolicySet::save_labeled(cp, &all_w, &label_refs)?;
+                        if let Some(log) = &log {
+                            log.checkpoint(st.iter, st.total_steps, "periodic", cp)?;
+                        }
                         ctx_ui.note(format!(
                             "Saved iter {} ({} policies) → {}",
                             st.iter,
@@ -502,7 +699,15 @@ mod cuda_session {
                     if stop_hook.as_mut().is_some_and(|pred| pred(st)) {
                         return Ok(RunControl::Stop);
                     }
-                    on_sample(&ctx_ui, ppo, st)
+                    let control = on_sample(&ctx_ui, ppo, st)?;
+                    if let (Some(log), Some(previous)) = (&log, &mut previous_rewards) {
+                        let current = artifacts::reward_weights(ppo);
+                        if current != *previous {
+                            log.event(st.iter, st.total_steps, "reward_weights", current.clone())?;
+                            *previous = current;
+                        }
+                    }
+                    Ok(control)
                 },
             )?;
             sink.finish()?;
@@ -510,6 +715,9 @@ mod cuda_session {
             let (weights, summary_line) = if let Some(cp) = self.checkpoint.as_deref() {
                 let w = ppo.all_policy_weights()?;
                 PolicySet::save_labeled(cp, &w, &label_refs)?;
+                if let Some(log) = &log {
+                    log.checkpoint(summary.completed_iters, summary.total_steps, "final", cp)?;
+                }
                 let line = format_summary(cp, w.len(), summary);
                 (Some(w), line)
             } else {
@@ -523,11 +731,56 @@ mod cuda_session {
                 );
                 (w, line)
             };
+            let skipped_evaluations = if let Some(worker) = &mut worker {
+                if worker.last_iteration != Some(summary.completed_iters) {
+                    let weights = weights.as_ref().ok_or_else(|| {
+                        operant::Error::Config(
+                            "evaluation requires exportable policy weights".into(),
+                        )
+                    })?;
+                    worker.offer(PolicySnapshot {
+                        iteration: summary.completed_iters,
+                        labels: policy_names.clone(),
+                        weights: weights.clone().into(),
+                    });
+                }
+                while let Some(done) = worker.drain_next()? {
+                    on_evaluation(done)?;
+                }
+                if worker.skipped > 0 {
+                    ctx_ui.note(format!(
+                        "Skipped or coalesced {} periodic evaluations",
+                        worker.skipped
+                    ));
+                }
+                worker.skipped
+            } else {
+                0
+            };
+            let best_score = if eval_selects_best {
+                evaluation_best
+            } else {
+                best_score
+            };
+            if let Some(log) = &log {
+                log.event(
+                    summary.completed_iters,
+                    summary.total_steps,
+                    "finished",
+                    serde_json::json!({
+                        "reason": format!("{:?}", summary.stop_reason),
+                        "skipped_evaluations": skipped_evaluations,
+                    }),
+                )?;
+            }
             ctx_ui.note(summary_line.clone());
             Ok(SessionOutcome {
                 weights,
                 summary,
                 best_score,
+                evaluations,
+                skipped_evaluations,
+                run_dir: log.as_ref().map(|log| log.dir.clone()),
                 summary_line,
             })
         }

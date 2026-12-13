@@ -1,6 +1,6 @@
 [package]
 name = "operant-envs"
-description = "Reference GPU-native and CPU-parity RL environments (CartPole, LunarLander) for Operant."
+description = "GPU-native reinforcement learning environments and CPU reference implementations for Operant."
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -8,23 +8,26 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+readme = "../../README.md"
+keywords = ["rl", "reinforcement-learning", "gpu", "cuda", "simulation"]
+categories = ["science", "simulation"]
 
 [lints]
 workspace = true
 
 [features]
 default = ["cuda"]
-cuda = ["operant/cuda", "operant-monitor/cuda", "dep:cuda-async", "dep:cuda-core", "dep:cutile"]
+cuda = ["operant/cuda", "operant-monitor/cuda", "dep:cutile"]
 
 [dependencies]
-operant = { path = "../operant", default-features = false }
-cuda-async = { workspace = true, optional = true }
-cuda-core = { workspace = true, optional = true }
+operant.workspace = true
 cutile = { workspace = true, optional = true }
 
 [dev-dependencies]
-operant-monitor = { path = "../operant-monitor" }
+operant-monitor.workspace = true
 ratatui.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true
 
 [[bench]]
 name = "throughput"
@@ -53,4 +56,24 @@ required-features = ["cuda"]
 
 [[test]]
 name = "ppo_train"
+required-features = ["cuda"]
+
+[[example]]
+name = "pendulum"
+required-features = ["cuda"]
+
+[[test]]
+name = "pendulum"
+required-features = ["cuda"]
+
+[[example]]
+name = "mappo"
+required-features = ["cuda"]
+
+[[test]]
+name = "mappo"
+required-features = ["cuda"]
+
+[[example]]
+name = "multi_discrete"
 required-features = ["cuda"]

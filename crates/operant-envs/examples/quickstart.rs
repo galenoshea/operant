@@ -25,6 +25,7 @@ mod glider_kernels {
     pub unsafe fn step_glider<const BM: i32>(
         state_io: &mut Tensor<f32, { [BM, 4] }>,
         obs_out: &Tensor<f32, { [-1, 16] }>,
+        final_obs: &Tensor<f32, { [-1, 16] }>,
         term_out: &mut Tensor<f32, { [BM, 1] }>,
         trunc_out: &mut Tensor<f32, { [BM, 1] }>,
         met_out: &mut Tensor<f32, { [BM, 2] }>,
@@ -72,6 +73,10 @@ mod glider_kernels {
         // SAFETY: `pid.0` is unique per block and columns `2..16` stay zero from allocation.
         let mut op = unsafe { obs_out.partition_full_mut(shape![BM, 2]) };
         op.store(st01, [pid.0, 0i32]);
+        // SAFETY: the same block owns these final observation rows and writes only active columns.
+        let mut final_rows = unsafe { final_obs.partition_full_mut(shape![BM, 2]) };
+        let successor: Tile<f32, { [BM, 2] }> = cat(pos1, vel1, 1i32);
+        final_rows.store(successor, [pid.0, 0i32]);
     }
 }
 
@@ -103,6 +108,7 @@ impl Env for GliderEnv {
     fn spec(&self) -> EnvSpec {
         // Tune reward shaping right here (no GPU kernel edits needed):
         EnvSpec::new(self.n, 2, 3)
+            .final_observations()
             .actions(["LEFT", "COAST", "RIGHT"])
             .metrics(&[
                 MetricSpec::reward_mean("abs_pos", -1.0),
@@ -120,12 +126,17 @@ impl Env for GliderEnv {
             .metrics
             .as_deref_mut()
             .ok_or_else(|| Error::Config("GliderEnv requires io.metrics".into()))?;
+        let final_obs = io
+            .final_obs
+            .as_deref()
+            .ok_or_else(|| Error::Config("GliderEnv requires io.final_obs".into()))?;
         // SAFETY: `self.n % BM == 0` and all `StepIo` tensors are validated contiguous shapes.
         unsafe {
             scope.record(
                 glider_kernels::step_glider(
                     (&mut self.state).partition([BM, 4]),
                     &*io.obs,
+                    final_obs,
                     io.terminated.partition([BM, 1]),
                     io.truncated.partition([BM, 1]),
                     met.partition([BM, 2]),

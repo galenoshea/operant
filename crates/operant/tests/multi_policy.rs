@@ -1,7 +1,10 @@
-//! GPU integration test proving `PpoConfig::num_policies > 1` trains genuinely independent
+//! GPU integration test proving multiple `Ppo::builder` policies train genuinely independent
 //! neural networks in the same batched environment (even with identical observations and
 //! opposite optimal actions).
 #![cfg(feature = "cuda")]
+
+#[path = "support/cuda.rs"]
+mod cuda;
 
 use std::sync::Arc;
 
@@ -11,8 +14,7 @@ use operant::kernels::generics;
 use operant::policy::{HostPolicy, MinGru, Mlp, ModelKind, PolicyWeights};
 use operant::ppo::{Execution, Ppo, PpoConfig, Precision};
 use operant::{
-    CudaContext, CudaStream, GpuTensor, Result, enable_jit_cache, is_cuda_available,
-    tensor_to_host, zeros,
+    CudaContext, CudaStream, GpuTensor, Result, enable_jit_cache, tensor_to_host, zeros,
 };
 
 const BM: usize = 16;
@@ -136,7 +138,7 @@ impl Env for OppositeBanditEnv {
 
 #[test]
 fn two_independent_policies_learn_opposite_actions_in_async_bf16() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("two_independent_policies_learn_opposite_actions_in_async_bf16") {
         return;
     }
     let _ = enable_jit_cache();
@@ -243,7 +245,7 @@ fn two_independent_policies_learn_opposite_actions_in_async_bf16() {
 
 #[test]
 fn mlp_export_warm_start_and_host_forward_into_work() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("mlp_export_warm_start_and_host_forward_into_work") {
         return;
     }
     let _ = enable_jit_cache();
@@ -309,7 +311,7 @@ fn mlp_export_warm_start_and_host_forward_into_work() {
 
 #[test]
 fn rollout_sampling_is_seeded_and_independent_across_policies() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("rollout_sampling_is_seeded_and_independent_across_policies") {
         return;
     }
     let _ = enable_jit_cache();
@@ -423,7 +425,7 @@ fn rollout_sampling_is_seeded_and_independent_across_policies() {
 
 #[test]
 fn unequal_roles_shared_policy_and_frozen_opponent_work() {
-    if !is_cuda_available() {
+    if !cuda::gpu_available("unequal_roles_shared_policy_and_frozen_opponent_work") {
         return;
     }
     let _ = enable_jit_cache();

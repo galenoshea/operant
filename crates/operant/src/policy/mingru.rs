@@ -105,11 +105,15 @@ pub struct MinGruState<A: Elem> {
     scale_enc: f32,
     scale_gru: f32,
     w_all: GpuTensor<f32>,
-    m_all: GpuTensor<f32>,
     shadow: GpuTensor<A>,
     rollout_w: Option<GpuTensor<A>>,
     h1: GpuTensor<A>,
     h2: GpuTensor<A>,
+    learner: Option<MinGruLearner<A>>,
+}
+
+struct MinGruLearner<A: Elem> {
+    m_all: GpuTensor<f32>,
     slot_st1: Vec<GpuTensor<A>>,
     slot_st2: Vec<GpuTensor<A>>,
     enc: GpuTensor<A>,
@@ -126,8 +130,6 @@ pub struct MinGruState<A: Elem> {
     g_all: GpuTensor<f32>,
     norm_parts: GpuTensor<f32>,
 }
-
-impl<A: Elem> MinGruState<A> {}
 
 fn init_mingru_weights(seed: u64, h: usize, obs_dim: usize, n_act: usize) -> Vec<f32> {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(seed);
@@ -159,6 +161,21 @@ impl Policy for MinGru {
     type State<A: Elem> = MinGruState<A>;
 
     fn validate_layout(&self, layout: &crate::env::EnvLayout) -> Result<()> {
+        if layout.critic_obs_dim != 0 {
+            return Err(Error::Config(
+                "centralized critic observations require Mlp".into(),
+            ));
+        }
+        if !layout.action_branches.is_empty() {
+            return Err(Error::Config(
+                "MinGru does not support multi-discrete actions; use Mlp".into(),
+            ));
+        }
+        if layout.continuous_dims != 0 {
+            return Err(Error::Config(
+                "MinGru does not support continuous actions; use Mlp".into(),
+            ));
+        }
         let h = self.hidden;
         if !matches!(h, 32 | 64 | 128) {
             return Err(Error::Config(format!(
@@ -198,6 +215,36 @@ impl Policy for MinGru {
         stream: &Arc<CudaStream>,
         spec: PolicyBuildSpec,
     ) -> Result<Self::State<A>> {
+        self.build_state(stream, spec, true)
+    }
+
+    fn build_frozen<A: Elem>(
+        &self,
+        stream: &Arc<CudaStream>,
+        spec: PolicyBuildSpec,
+    ) -> Result<Self::State<A>> {
+        self.build_state(stream, spec, false)
+    }
+}
+
+impl MinGru {
+    fn build_state<A: Elem>(
+        &self,
+        stream: &Arc<CudaStream>,
+        spec: PolicyBuildSpec,
+        trainable: bool,
+    ) -> Result<MinGruState<A>> {
+        PolicyWeights::validate_branches(
+            ModelKind::MinGru,
+            spec.n_actions,
+            spec.continuous_dims,
+            spec.action_branches,
+        )?;
+        PolicyWeights::validate_action_metadata(
+            ModelKind::MinGru,
+            spec.n_actions,
+            spec.continuous_dims,
+        )?;
         let h = self.hidden;
         if !matches!(h, 32 | 64 | 128) {
             return Err(Error::Config(format!(
@@ -223,14 +270,36 @@ impl Policy for MinGru {
         } else {
             init_mingru_weights(spec.seed, h, spec.obs_dim, spec.n_actions)
         };
-        let act = || zeros(stream, &[spec.nb, tb, h]);
-        let dw = || zeros(stream, &[spec.ch, h, h]);
-        let mut slot_st1 = Vec::with_capacity(spec.num_slots);
-        let mut slot_st2 = Vec::with_capacity(spec.num_slots);
-        for _ in 0..spec.num_slots {
-            slot_st1.push(zeros(stream, &[spec.agents, h])?);
-            slot_st2.push(zeros(stream, &[spec.agents, h])?);
-        }
+        let learner = trainable
+            .then(|| -> Result<_> {
+                let act = || zeros(stream, &[spec.nb, tb, h]);
+                let dw = || zeros(stream, &[spec.ch, h, h]);
+                let mut slot_st1 = Vec::with_capacity(spec.num_slots);
+                let mut slot_st2 = Vec::with_capacity(spec.num_slots);
+                for _ in 0..spec.num_slots {
+                    slot_st1.push(zeros(stream, &[spec.agents, h])?);
+                    slot_st2.push(zeros(stream, &[spec.agents, h])?);
+                }
+                Ok(MinGruLearner {
+                    m_all: zeros(stream, &[16, h, h])?,
+                    slot_st1,
+                    slot_st2,
+                    enc: act()?,
+                    hp1: act()?,
+                    x1: act()?,
+                    hp2: act()?,
+                    x2: act()?,
+                    gx1: act()?,
+                    gx2: act()?,
+                    dwe: zeros(stream, &[spec.ch, spec.obs_stride, h])?,
+                    dwg1: [dw()?, dw()?, dw()?],
+                    dwg2: [dw()?, dw()?, dw()?],
+                    dwd: zeros(stream, &[spec.ch, h, ROW])?,
+                    g_all: zeros(stream, &[8, h, h])?,
+                    norm_parts: zeros(stream, &[8, h / 4])?,
+                })
+            })
+            .transpose()?;
         Ok(MinGruState {
             spec,
             h,
@@ -241,30 +310,15 @@ impl Policy for MinGru {
             scale_enc: (h as f32 / spec.obs_dim as f32).sqrt(),
             scale_gru: 3.0_f32.sqrt(),
             w_all: tensor_from_host(stream, &w_host, &[16, h, h])?,
-            m_all: zeros(stream, &[16, h, h])?,
             shadow: init_shadow(stream, &w_host, &[16, h, h])?,
-            rollout_w: if spec.async_rollout {
+            rollout_w: if trainable && spec.async_rollout {
                 Some(zeros(stream, &[16, h, h])?)
             } else {
                 None
             },
             h1: zeros(stream, &[spec.agents, h])?,
             h2: zeros(stream, &[spec.agents, h])?,
-            slot_st1,
-            slot_st2,
-            enc: act()?,
-            hp1: act()?,
-            x1: act()?,
-            hp2: act()?,
-            x2: act()?,
-            gx1: act()?,
-            gx2: act()?,
-            dwe: zeros(stream, &[spec.ch, spec.obs_stride, h])?,
-            dwg1: [dw()?, dw()?, dw()?],
-            dwg2: [dw()?, dw()?, dw()?],
-            dwd: zeros(stream, &[spec.ch, h, ROW])?,
-            g_all: zeros(stream, &[8, h, h])?,
-            norm_parts: zeros(stream, &[8, h / 4])?,
+            learner,
         })
     }
 }
@@ -289,18 +343,22 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
         scope: &Scope,
         slot_idx: usize,
     ) -> core::result::Result<(), DeviceError> {
+        let learner = self
+            .learner
+            .as_mut()
+            .ok_or_else(|| DeviceError::Launch("frozen policy has no learner buffers".into()))?;
         // SAFETY: `slot_st1`/`slot_st2` and `h1`/`h2` have shape `[agents, h]` with `agents % RBM == 0`.
         unsafe {
             scope.record(
                 copy_row(
-                    (&mut self.slot_st1[slot_idx]).partition([RBM, self.h]),
+                    (&mut learner.slot_st1[slot_idx]).partition([RBM, self.h]),
                     &self.h1,
                 )
                 .generics(crate::generics![A::TILE_NAME, RBM, self.h]),
             )?;
             scope.record(
                 copy_row(
-                    (&mut self.slot_st2[slot_idx]).partition([RBM, self.h]),
+                    (&mut learner.slot_st2[slot_idx]).partition([RBM, self.h]),
                     &self.h2,
                 )
                 .generics(crate::generics![A::TILE_NAME, RBM, self.h]),
@@ -377,6 +435,7 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
             .rollout_w
             .as_ref()
             .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
+        let (term, trunc) = ctx.cutoff.unwrap_or((ctx.term, ctx.trunc));
         // SAFETY: `agents % RBM == 0`, `ctx.row_b0` is in bounds for `ctx.obs`/`term`/`trunc`,
         // `h1`/`h2` are `[agents, h]`, and `w` is `[16, h, h]`.
         let op = unsafe {
@@ -385,8 +444,8 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                 (&mut self.h1).partition([RBM, self.h]),
                 (&mut self.h2).partition([RBM, self.h]),
                 ctx.obs,
-                ctx.term,
-                ctx.trunc,
+                term,
+                trunc,
                 w,
                 ctx.row_b0,
             )
@@ -396,7 +455,8 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                 RBM,
                 self.h,
                 self.spec.obs_stride,
-                ctx.update_state
+                ctx.update_state,
+                ctx.cutoff.is_some()
             ])
         };
         if self.h == HIDDEN {
@@ -412,16 +472,20 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
         scope: &Scope,
         ctx: ForwardCtx<'_, A>,
     ) -> core::result::Result<(), DeviceError> {
+        let learner = self
+            .learner
+            .as_mut()
+            .ok_or_else(|| DeviceError::Launch("frozen policy has no learner buffers".into()))?;
         let w = A::active_weights(&self.w_all, &self.shadow);
-        let st1 = &self.slot_st1[ctx.slot_idx];
-        let st2 = &self.slot_st2[ctx.slot_idx];
+        let st1 = &learner.slot_st1[ctx.slot_idx];
+        let st2 = &learner.slot_st2[ctx.slot_idx];
         let occ2 = || CompileOptions::new().occupancy(2);
         // SAFETY: all tensor shapes match `MinGru::build` and `PolicyBuildSpec` tiling contracts.
         unsafe {
             let op1 = enc_gru1_fwd(
-                (&mut self.enc).partition([1, self.tb, self.h]),
-                (&mut self.hp1).partition([1, self.tb, self.h]),
-                (&mut self.x1).partition([1, self.tb, self.h]),
+                (&mut learner.enc).partition([1, self.tb, self.h]),
+                (&mut learner.hp1).partition([1, self.tb, self.h]),
+                (&mut learner.x1).partition([1, self.tb, self.h]),
                 ctx.slot_obs,
                 ctx.slot_term,
                 st1,
@@ -444,9 +508,9 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
             }
 
             let op2 = gru2_fwd(
-                (&mut self.hp2).partition([1, self.tb, self.h]),
-                (&mut self.x2).partition([1, self.tb, self.h]),
-                &self.x1,
+                (&mut learner.hp2).partition([1, self.tb, self.h]),
+                (&mut learner.x2).partition([1, self.tb, self.h]),
+                &learner.x1,
                 ctx.slot_term,
                 st2,
                 w,
@@ -467,7 +531,7 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
             }
 
             scope.record(
-                dec_fwd(ctx.dec_out.partition([1, self.tb, ROW]), &self.x2, w).generics(
+                dec_fwd(ctx.dec_out.partition([1, self.tb, ROW]), &learner.x2, w).generics(
                     crate::generics![
                         A::TILE_NAME,
                         A::TF32,
@@ -487,16 +551,20 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
         scope: &Scope,
         ctx: BackwardCtx<'_, A>,
     ) -> core::result::Result<(), DeviceError> {
+        let learner = self
+            .learner
+            .as_mut()
+            .ok_or_else(|| DeviceError::Launch("frozen policy has no learner buffers".into()))?;
         let ni = self.spec.nb / self.spec.ch;
         let occ2 = || CompileOptions::new().occupancy(2);
         let w = A::active_weights(&self.w_all, &self.shadow);
         // SAFETY: all tensor shapes match `MinGru::build` and `PolicyBuildSpec` tiling contracts.
         unsafe {
             let dec_bwd_op = dec_bwd(
-                (&mut self.gx2).partition([ni, self.tb, self.h]),
-                (&mut self.dwd).partition([1, self.h, ROW]),
+                (&mut learner.gx2).partition([ni, self.tb, self.h]),
+                (&mut learner.dwd).partition([1, self.h, ROW]),
                 ctx.gdec,
-                &self.x2,
+                &learner.x2,
                 w,
             )
             .generics(crate::generics![
@@ -516,15 +584,15 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                 scope.record(dec_bwd_op)?;
             }
 
-            let [d2h, d2g, d2p] = &mut self.dwg2;
+            let [d2h, d2g, d2p] = &mut learner.dwg2;
             let op_g2 = gru2_bwd_fused(
-                (&mut self.gx1).partition([ni, self.tb, self.h]),
+                (&mut learner.gx1).partition([ni, self.tb, self.h]),
                 d2h.partition([1, self.h, self.h]),
                 d2g.partition([1, self.h, self.h]),
                 d2p.partition([1, self.h, self.h]),
-                &self.gx2,
-                &self.x1,
-                &self.hp2,
+                &learner.gx2,
+                &learner.x1,
+                &learner.hp2,
                 ctx.slot_term,
                 w,
                 ctx.a0b,
@@ -544,15 +612,15 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                 scope.record(op_g2)?;
             }
 
-            let [d1h, d1g, d1p] = &mut self.dwg1;
+            let [d1h, d1g, d1p] = &mut learner.dwg1;
             let op_g1 = gru1_enc_bwd_fused(
                 d1h.partition([1, self.h, self.h]),
                 d1g.partition([1, self.h, self.h]),
                 d1p.partition([1, self.h, self.h]),
-                (&mut self.dwe).partition([1, self.spec.obs_stride, self.h]),
-                &self.gx1,
-                &self.enc,
-                &self.hp1,
+                (&mut learner.dwe).partition([1, self.spec.obs_stride, self.h]),
+                &learner.gx1,
+                &learner.enc,
+                &learner.hp1,
                 ctx.slot_obs,
                 ctx.slot_term,
                 w,
@@ -575,19 +643,19 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                 scope.record(op_g1)?;
             }
 
-            let ([d1h, d1g, d1p], [d2h, d2g, d2p]) = (&self.dwg1, &self.dwg2);
+            let ([d1h, d1g, d1p], [d2h, d2g, d2p]) = (&learner.dwg1, &learner.dwg2);
             scope.record(
                 reduce_all_grads(
-                    (&mut self.g_all).partition([1, 4, self.h]),
-                    (&mut self.norm_parts).partition([1, 1]),
+                    (&mut learner.g_all).partition([1, 4, self.h]),
+                    (&mut learner.norm_parts).partition([1, 1]),
                     d1h,
                     d1g,
                     d1p,
                     d2h,
                     d2g,
                     d2p,
-                    &self.dwe,
-                    &self.dwd,
+                    &learner.dwe,
+                    &learner.dwd,
                 )
                 .generics(crate::generics![
                     self.spec.ch,
@@ -600,10 +668,10 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
             scope.record(
                 muon_step_all(
                     (&mut self.w_all).partition([4, self.h, self.h]),
-                    (&mut self.m_all).partition([4, self.h, self.h]),
+                    (&mut learner.m_all).partition([4, self.h, self.h]),
                     (&mut self.shadow).partition([4, self.h, self.h]),
-                    &self.g_all,
-                    &self.norm_parts,
+                    &learner.g_all,
+                    &learner.norm_parts,
                     ctx.lr,
                     self.spec.max_grad_norm,
                     self.scale_gru,
@@ -657,9 +725,13 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
     }
 
     fn debug_slot0_states(&self, stream: &Arc<CudaStream>) -> Result<[Vec<f32>; 2]> {
+        let Some(learner) = self.learner.as_ref() else {
+            let len = self.spec.agents * self.h;
+            return Ok([vec![0.0; len], vec![0.0; len]]);
+        };
         Ok([
-            A::tensor_to_f32(&self.slot_st1[0], stream)?,
-            A::tensor_to_f32(&self.slot_st2[0], stream)?,
+            A::tensor_to_f32(&learner.slot_st1[0], stream)?,
+            A::tensor_to_f32(&learner.slot_st2[0], stream)?,
         ])
     }
 }
