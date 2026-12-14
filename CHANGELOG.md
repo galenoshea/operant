@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.4.0 development
+## 0.4.0
+
+- Added optional Python bindings for native CUDA PPO and batched CPU inference.
+- Added checked observation inputs, non-finite training diagnostics and a learning-rate floor after the schedule ends.
+- Added fixed-budget, five-seed learning benchmarks for CartPole, Pendulum and Cooperative Switches.
 
 - Added bounded continuous actions, multi-discrete actions, and optional centralized critics for MLP PPO.
 - Added input validation for PPO learning settings. Zero learning rate remains supported.

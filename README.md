@@ -11,6 +11,7 @@
   <a href="#using-as-a-dependency">Install</a> ·
   <a href="#how-it-works">How it works</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
+  <a href="crates/operant-python/README.md">Python</a> ·
   <a href="docs/USAGE.md">Usage guide</a>
 </p>
 
@@ -46,6 +47,20 @@ The `watch` example loads that checkpoint and runs the policy on the CPU in a
 
 The [usage guide](docs/USAGE.md) covers training options, JSONL metrics, custom
 checkpoints, and embedding the trainer in a Rust application.
+
+[Supported configurations and troubleshooting](docs/COMPATIBILITY.md) · [Security](SECURITY.md)
+
+## Python
+
+The optional [Python extension](crates/operant-python/README.md) provides batch CPU inference and a CUDA trainer for four built-in environments. A single Python call can run millions of transitions while Rust owns the training loop and releases the GIL.
+
+```python
+import operant
+
+with operant.PPO("Pendulum", agents=1024, total_timesteps=8_388_608) as trainer:
+    stats = trainer.train(steps=8_388_608)
+    trainer.save("pendulum.policy")
+```
 
 ## Using as a dependency
 
@@ -90,6 +105,12 @@ loading the resulting policy on the CPU.
 
 ## Benchmarks
 
+Measure training progress with the [five-seed learning benchmark](docs/BENCHMARKS.md). It reports time to a validation target, missed targets and final CPU evaluation separately.
+
+```sh
+cargo bench --locked -p operant-envs --bench learning
+```
+
 Run the throughput benchmarks from the workspace root. The harness warms up
 before timing CartPole, Lunar Lander, Pendulum, multi-discrete actions,
 local and centralized critics, and stats readback. Pass a substring to select cases.
@@ -119,10 +140,11 @@ to reach a mean episode length of 195 steps, excluding JIT and graph setup.
 
 ## Development
 
-The workspace is split into three crates:
+The workspace contains three Rust SDK crates and an optional Python extension:
 - [`crates/operant/`](crates/operant/) — core RL trainer, cuTile kernels, `Env`/`Policy` traits, `HostPolicy`, and raw `PpoStats`/`MetricSpec`/`SlotTag` contracts
 - [`crates/operant-monitor/`](crates/operant-monitor/) — terminal & log observability: live interactive `ratatui` dashboard (optional `tui` feature), `ConsoleReporter`, live `JsonlWriter`, and `Session`
 - [`crates/operant-envs/`](crates/operant-envs/) — GPU environments, CPU reference implementations, throughput benchmarks, and examples
+- [`crates/operant-python/`](crates/operant-python/) — optional Python package for training and CPU deployment
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and verification on CPU and GPU. Release changes are in [CHANGELOG.md](CHANGELOG.md).
 

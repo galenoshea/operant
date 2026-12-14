@@ -50,3 +50,12 @@ __pycache__/
 .DS_Store
 *.swp
 .idea/
+
+# Local credentials and private signing material
+*.key
+*.pem
+*.p12
+*.pfx
+.netrc
+.pypirc
+credentials.toml

@@ -40,3 +40,11 @@ For a hot-path change, report hardware, precision, execution mode, and
 baseline and candidate runs. The [throughput benchmark](README.md#benchmarks)
 reports warmed steps per second. Use a separate evaluation protocol to report
 how quickly policies reach a target score.
+
+## Release checks
+
+1. Review the outgoing commit range, dependency lockfile, file list and [security policy](SECURITY.md). Run `cargo audit`, `gitleaks git --redact` and `git diff --check`.
+2. Run the CPU and GPU gates above on the candidate commit. Verify Linux and Windows CI on the same revision. Record the GPU, driver, toolchain and hardware scope.
+3. Build and install the CPU and CUDA [Python wheels](crates/operant-python/README.md) separately in a clean virtual environment. Run `python -I crates/operant-python/tests/test_bindings.py` for CPU and repeat with `OPERANT_REQUIRE_GPU=1` for CUDA.
+4. From a separate project pinned to the candidate commit, build the Glider example, validate its environment, train and save. Load the checkpoint in a second CPU-only project with no CUDA configuration.
+5. Review [compatibility](docs/COMPATIBILITY.md), the changelog, [benchmark protocol](docs/BENCHMARKS.md) and known limitations. Verify a release tag resolves to the tested commit and repeat the external consumer check against that tag. Publishing to package registries is a separate step.
