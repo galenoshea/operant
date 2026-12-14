@@ -64,12 +64,13 @@ with operant.PPO("Pendulum", agents=1024, total_timesteps=8_388_608) as trainer:
 
 ## Using as a dependency
 
-Operant is not yet published for `v0.4.0`; depend on it directly from Git (Operant re-exports `cutile`, so one dependency is enough for custom GPU environments):
+Add the crates you need to your `Cargo.toml`. The core crate re-exports `cutile` for custom GPU environments.
 
 ```toml
 [dependencies]
-operant = { git = "https://github.com/galenoshea/operant" }
-operant-monitor = { git = "https://github.com/galenoshea/operant", features = ["cuda"] }
+operant = "0.4.0"
+operant-envs = "0.4.0" # Optional built-in environments
+operant-monitor = { version = "0.4.0", features = ["cuda"] }
 ```
 
 For headless training with `Session`, add `default-features = false` to the
@@ -79,7 +80,7 @@ For CPU-only deployment / inference (`HostPolicy`, zero external dependencies):
 
 ```toml
 [dependencies]
-operant = { git = "https://github.com/galenoshea/operant", default-features = false }
+operant = { version = "0.4.0", default-features = false }
 ```
 
 > **Tip for downstream repos:** In `dev`/`test` profiles (`debug = true`), `cutile-compiler` defaults to `-O0` device debug kernels unless `CUDA_RUST_DEBUG=none` is set. Add `CUDA_RUST_DEBUG = { value = "none", force = false }` under `[env]` in your `.cargo/config.toml` (or run with `--release`) for full GPU speed in tests and debug builds.
