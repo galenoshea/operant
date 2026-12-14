@@ -94,7 +94,7 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         let base = self.cfg.lr;
         let min_lr = base * self.cfg.min_lr_ratio;
         let i = self.iter_count.saturating_sub(1) as f32;
-        let u = i / self.total_epochs;
+        let u = (i / self.total_epochs).min(1.0);
         min_lr + 0.5 * (base - min_lr) * (1.0 + (core::f32::consts::PI * u).cos())
     }
 
@@ -159,7 +159,16 @@ impl<E: Env, M: Policy> Ppo<E, M> {
         let mut l = [0.0f32; ROW];
         if !self.loss_m_list.is_empty() {
             let inv_k = 1.0 / (self.loss_m_list.len() as f32);
-            for chunk in self.readback.loss.as_slice().as_chunks::<ROW>().0 {
+            for (index, chunk) in self
+                .readback
+                .loss
+                .as_slice()
+                .as_chunks::<ROW>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                check_diagnostics(chunk, index, self.iter_count)?;
                 for (dst, &src) in l.iter_mut().zip(chunk) {
                     *dst += src * inv_k;
                 }
@@ -363,4 +372,42 @@ fn finalize_group(
         })
         .collect();
     (episodes, metrics)
+}
+
+// Inspect the already synchronized host sample. No extra readback or device synchronization.
+fn check_diagnostics(row: &[f32; ROW], policy: usize, iteration: usize) -> Result<()> {
+    const FIELDS: [&str; 9] = [
+        "policy_loss",
+        "value_loss",
+        "entropy",
+        "approx_kl",
+        "clip_frac",
+        "mean_return",
+        "mean_squared_return",
+        "mean_squared_error",
+        "mean_error",
+    ];
+    for (field, value) in FIELDS.iter().zip(row) {
+        if !value.is_finite() {
+            return Err(Error::Config(format!(
+                "non-finite {field} for trainable policy {policy} at iteration {iteration}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn diagnostics_identify_the_failing_policy_before_aggregation() {
+        let mut row = [0.0; ROW];
+        check_diagnostics(&row, 0, 0).unwrap();
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            row[3] = bad;
+            let error = check_diagnostics(&row, 2, 12).unwrap_err().to_string();
+            assert!(error.contains("approx_kl") && error.contains("policy 2 at iteration 12"));
+        }
+    }
 }

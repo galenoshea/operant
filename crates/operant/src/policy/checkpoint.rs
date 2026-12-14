@@ -133,6 +133,26 @@ pub struct PolicyWeights {
 }
 
 impl PolicyWeights {
+    /// Checks the exact unpadded input width and rejects non-finite observations.
+    /// Legacy v1/v2 files only store the padded width, so accept shorter inputs there.
+    pub fn validate_observation(&self, obs: &[f32]) -> crate::Result<()> {
+        let legacy = self.n_actions == 0 && self.continuous_dims == 0;
+        if obs.is_empty() || obs.len() > self.obs_dim || (!legacy && obs.len() != self.obs_dim) {
+            return Err(crate::Error::Config(format!(
+                "expected {}{} observation values, got {}",
+                if legacy { "1.." } else { "" },
+                self.obs_dim,
+                obs.len()
+            )));
+        }
+        if let Some(index) = obs.iter().position(|x| !x.is_finite()) {
+            return Err(crate::Error::Config(format!(
+                "observation[{index}] must be finite"
+            )));
+        }
+        Ok(())
+    }
+
     /// Validates default-width `MinGru` (`hidden = 32`, `obs_stride = 16`) tensor sizes.
     pub fn new(enc: Vec<f32>, gru: Vec<f32>, dec: Vec<f32>) -> Result<Self> {
         Self::with_dims(HIDDEN, ROW, enc, gru, dec)

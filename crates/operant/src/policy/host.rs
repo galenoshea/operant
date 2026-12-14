@@ -57,6 +57,18 @@ impl HostPolicy {
         }
     }
 
+    /// Validates input before changing recurrent state. The output buffer follows
+    /// [`Self::forward_into`] and can be empty for value-only inference.
+    pub fn try_forward_into(
+        &mut self,
+        obs: &[f32],
+        logits_out: &mut [f32],
+        reset: bool,
+    ) -> crate::Result<f32> {
+        self.w.validate_observation(obs)?;
+        Ok(self.forward_into(obs, logits_out, reset))
+    }
+
     /// Allocation-free single-agent forward pass into `logits_out`, returning the scalar value estimate.
     ///
     /// Writes `n = logits_out.len().min(15)` action logits into `logits_out[..n]` (using the checkpoint's
@@ -136,7 +148,7 @@ impl HostPolicy {
                 actions.len()
             )));
         }
-        let value = self.forward_into(obs, actions, false);
+        let value = self.try_forward_into(obs, actions, false)?;
         for action in actions {
             *action = action.tanh();
         }
@@ -161,7 +173,7 @@ impl HostPolicy {
             )));
         }
         let mut logits = [0.0; ROW - 1];
-        let value = self.forward_into(obs, &mut logits, false);
+        let value = self.try_forward_into(obs, &mut logits, false)?;
         let mut start = 0;
         for (action, len) in actions.iter_mut().zip(branches.sizes()) {
             let end = start + len;
@@ -189,6 +201,7 @@ impl HostPolicy {
                     .into(),
             ));
         }
+        self.w.validate_observation(obs)?;
         Ok(self.act_greedy(obs, reset))
     }
 
@@ -236,5 +249,36 @@ fn min_gru_into(w: &[f32], h_dim: usize, layer: usize, x: &[f32], h: &mut [f32],
         h[j] += sigmoid(gate) * (h_tilde - h[j]);
         let s = sigmoid(proj);
         out[j] = s * h[j] + (1.0 - s) * x[j];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_actions_reject_invalid_observations_before_recurrent_updates() {
+        let weights = PolicyWeights::new_mingru(
+            32,
+            4,
+            16,
+            2,
+            vec![0.01; 16 * 32],
+            vec![0.01; 2 * 32 * 128],
+            vec![0.01; 32 * 16],
+        )
+        .unwrap();
+        let mut actor = HostPolicy::new(weights);
+        actor.try_act_greedy(&[1.0; 4], true).unwrap();
+        let history = actor.h1.clone();
+        for obs in [
+            &[1.0; 3][..],
+            &[1.0; 5],
+            &[f32::NAN; 4],
+            &[f32::INFINITY; 4],
+        ] {
+            assert!(actor.try_act_greedy(obs, true).is_err());
+            assert_eq!(actor.h1, history);
+        }
     }
 }

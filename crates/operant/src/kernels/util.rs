@@ -32,7 +32,8 @@ mod util_k {
         let one: Tile<f32, { [1] }> = constant(1.0f32, shape![1]);
         let mn: Tile<f32, { [1] }> = min_lr.broadcast(shape![1]);
         let bs: Tile<f32, { [1] }> = base.broadcast(shape![1]);
-        lr_o.store(mn + half * (bs - mn) * (one + cos(pi * u)));
+        // Repeated training calls must not restart the cosine schedule.
+        lr_o.store(mn + half * (bs - mn) * (one + cos(pi * min_tile(u, one))));
         it.store(i + one);
     }
 
