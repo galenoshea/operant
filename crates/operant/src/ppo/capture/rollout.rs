@@ -9,7 +9,7 @@ use crate::kernels::{
     accum_metrics, pack_final_value, pack_rollout_tail, sample_categorical,
     sample_categorical_unmasked, sample_gaussian, sample_multi_discrete,
 };
-use crate::policy::{Elem, FusedRolloutCtx, InferCtx, PolicyState};
+use crate::policy::{Elem, FusedRolloutCtx, InferCtx, PolicyState, TimeoutValue};
 use crate::ppo::config::{B_BLK, RBM};
 use crate::ppo::critic::VALUE_COL;
 
@@ -42,9 +42,17 @@ fn record_policy_step<E: Env, A: Elem, S: PolicyState<A>>(
     let pst = &mut cx.pst_list[p];
     let io = &mut *cx.io;
     let bg = RBM / B_BLK;
+    // At t > 0 the previous successor and pre-reset history are still live. The
+    // final transition is handled separately before switching rollout buffers.
+    let previous = io.final_obs.as_ref().filter(|_| {
+        t > 0
+            && !hp.slices[p].frozen
+            && policy.critic.is_none()
+            && policy.actor.fuses_timeout_values()
+    });
     let fused =
         if hp.continuous_dims == 0 && hp.action_branches.is_empty() && policy.critic.is_none() {
-            policy.actor.record_fused_rollout_step(
+            policy.actor.record_fused_step_with_final(
                 s,
                 FusedRolloutCtx {
                     t,
@@ -62,6 +70,7 @@ fn record_policy_step<E: Env, A: Elem, S: PolicyState<A>>(
                     trunc: &io.trunc,
                     mask: &io.mask,
                 },
+                previous,
             )
         } else {
             None
@@ -69,7 +78,7 @@ fn record_policy_step<E: Env, A: Elem, S: PolicyState<A>>(
     match fused {
         Some(res) => res,
         None => {
-            policy.actor.record_infer(
+            policy.actor.record_infer_with_final(
                 s,
                 InferCtx {
                     row_b0,
@@ -80,11 +89,17 @@ fn record_policy_step<E: Env, A: Elem, S: PolicyState<A>>(
                     update_state: true,
                     cutoff: None,
                 },
+                previous.map(|obs| TimeoutValue {
+                    obs,
+                    aux: &mut slot.aux,
+                    t: t - 1,
+                    column: hp.value_col(),
+                }),
             )?;
             if let Some(critic) = &mut policy.critic
                 && let Some(obs) = &mut slot.critic_obs
             {
-                critic.record_step(s, hp, io, t, row_b0, obs, step_dec)?;
+                critic.record_step(s, hp, io, t, row_b0, obs, &mut slot.aux, step_dec)?;
             }
             if let Some(samples) = &mut slot.samples {
                 // SAFETY: the slot and environment tensors use validated aligned policy slices.
@@ -290,34 +305,35 @@ pub(super) fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
         }
         if let (Some(obs), Some(no_reset)) = (&cx.io.final_obs, &cx.io.no_reset) {
             for (p, slice) in cx.hp.slices.iter().enumerate() {
-                if slice.frozen {
+                // Custom policies can retain separate, read-only final inference.
+                if slice.frozen
+                    || policies[p].critic.is_some()
+                    || policies[p].actor.fuses_timeout_values()
+                {
                     continue;
                 }
                 let row_b0 = (slice.offset / RBM) as i32;
-                let infer = |dec_out| InferCtx {
-                    row_b0,
-                    obs,
-                    term: no_reset,
-                    trunc: no_reset,
-                    dec_out,
-                    update_state: false,
-                    cutoff: Some((&cx.io.term, &cx.io.trunc)),
-                };
-                let (dec, value_col) = if let Some(critic) = &mut policies[p].critic {
-                    critic.model.record_infer(s, infer(&mut critic.step_dec))?;
-                    (&critic.step_dec, VALUE_COL)
-                } else {
-                    let dec = &mut scratch.step_decs[p];
-                    policies[p].actor.record_infer(s, infer(dec))?;
-                    (&*dec, cx.hp.value_col())
-                };
+                let dec = &mut scratch.step_decs[p];
+                policies[p].actor.record_infer(
+                    s,
+                    InferCtx {
+                        row_b0,
+                        obs,
+                        term: no_reset,
+                        trunc: no_reset,
+                        dec_out: dec,
+                        update_state: false,
+                        cutoff: Some((&cx.io.term, &cx.io.trunc)),
+                    },
+                )?;
+                let value_col = cx.hp.value_col();
                 // SAFETY: each block owns RBM rows from this policy, or RBM/B_BLK groups in aux.
                 // The decoder and flags cover that slice and t lies within the captured horizon.
                 unsafe {
                     s.record(
                         pack_final_value(
                             (&mut slots[p].aux).partition([RBM / B_BLK, cx.hp.tb, 8]),
-                            dec,
+                            &*dec,
                             &cx.io.term,
                             &cx.io.trunc,
                             t,
@@ -343,11 +359,28 @@ pub(super) fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
             continue;
         }
         let b0 = (slice.offset / RBM) as i32;
+        // The same read-only inference completes the last timeout in this slot, before
+        // the async rollout can switch buffers or refresh its policy weights.
+        let previous = cx
+            .io
+            .final_obs
+            .as_ref()
+            .filter(|_| policies[p].critic.is_some() || policies[p].actor.fuses_timeout_values())
+            .map(|obs| TimeoutValue {
+                obs,
+                aux: &mut slots[p].aux,
+                t: horizon - 1,
+                column: if policies[p].critic.is_some() {
+                    VALUE_COL
+                } else {
+                    cx.hp.value_col()
+                },
+            });
         let (decoder, value_col) = if let Some(critic) = &mut policies[p].critic {
-            critic.record_infer(s, cx.io, b0)?;
+            critic.record_infer(s, cx.io, b0, previous)?;
             (&critic.step_dec, VALUE_COL)
         } else {
-            policies[p].actor.record_infer(
+            policies[p].actor.record_infer_with_final(
                 s,
                 InferCtx {
                     row_b0: b0,
@@ -358,6 +391,7 @@ pub(super) fn record_rollout<E: Env, A: Elem, S: PolicyState<A>>(
                     update_state: false,
                     cutoff: None,
                 },
+                previous,
             )?;
             (&scratch.step_decs[p], cx.hp.value_col())
         };

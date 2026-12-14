@@ -269,10 +269,7 @@ impl<E: Env, M: Policy> Ppo<E, M> {
                     )
                 })
                 .transpose()?,
-            no_reset: layout
-                .uses_final_observations
-                .then(|| zeros(stream, &[a, 1]))
-                .transpose()?,
+            no_reset: None,
             act: zeros(stream, &[a, layout.action_stride()])?,
             rew: zeros(stream, &[a, 1])?,
             term: zeros(stream, &[a, 1])?,

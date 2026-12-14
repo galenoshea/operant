@@ -9,10 +9,12 @@ use cutile::prelude::*;
 use super::checkpoint::{ModelKind, PolicyWeights};
 use super::gpu::{
     B_BLK, BackwardCtx, Elem, ForwardCtx, InferCtx, Policy, PolicyBuildSpec, PolicyState, RBM,
-    init_shadow,
+    TimeoutValue, init_shadow,
 };
 use crate::env::ROW;
-use crate::kernels::{copy_row, mlp_bwd, mlp_fwd, mlp_infer, mlp_muon_mat, mlp_reduce_mat};
+use crate::kernels::{
+    copy_row, mlp_bwd, mlp_fwd, mlp_infer, mlp_infer_with_final, mlp_muon_mat, mlp_reduce_mat,
+};
 use crate::rng::Xoshiro256PlusPlus;
 use crate::{CudaStream, Error, GpuTensor, Result, tensor_from_host, tensor_to_host, zeros};
 
@@ -321,6 +323,19 @@ impl<A: Elem> PolicyState<A> for MlpState<A> {
         scope: &Scope,
         ctx: InferCtx<'_>,
     ) -> core::result::Result<(), DeviceError> {
+        self.record_infer_with_final(scope, ctx, None)
+    }
+
+    fn fuses_timeout_values(&self) -> bool {
+        true
+    }
+
+    fn record_infer_with_final(
+        &mut self,
+        scope: &Scope,
+        ctx: InferCtx<'_>,
+        previous: Option<TimeoutValue<'_>>,
+    ) -> core::result::Result<(), DeviceError> {
         let (w1, w2, w3) = match &self.rollout_w {
             Some([rw1, rw2, rw3]) => (rw1, rw2, rw3),
             None => (
@@ -329,6 +344,40 @@ impl<A: Elem> PolicyState<A> for MlpState<A> {
                 A::active_weights(&self.w3, &self.sh3),
             ),
         };
+        if let Some(previous) = previous {
+            let bg = RBM / B_BLK;
+            // SAFETY: each block owns RBM policy rows and bg disjoint groups in aux. The
+            // previous transition lies in this rollout, and both observations share its stride.
+            unsafe {
+                scope.record(
+                    mlp_infer_with_final(
+                        ctx.dec_out.partition([RBM, ROW]),
+                        previous.aux.partition([bg, self.tb, 8]),
+                        ctx.obs,
+                        previous.obs,
+                        ctx.term,
+                        ctx.trunc,
+                        w1,
+                        w2,
+                        w3,
+                        ctx.row_b0,
+                        previous.t,
+                    )
+                    .generics(crate::generics![
+                        A::TILE_NAME,
+                        A::TF32,
+                        RBM,
+                        self.h,
+                        self.spec.obs_stride,
+                        bg,
+                        B_BLK,
+                        self.tb,
+                        previous.column
+                    ]),
+                )?;
+            }
+            return Ok(());
+        }
         let (term, trunc) = ctx.cutoff.unwrap_or((ctx.term, ctx.trunc));
         // SAFETY: `agents % RBM == 0`, `ctx.row_b0` is in bounds for `ctx.obs`,
         // and weights have shapes `[O, H]`, `[H, H]`, `[H, 16]`.
@@ -407,6 +456,13 @@ impl<A: Elem> PolicyState<A> for MlpState<A> {
             .ok_or_else(|| DeviceError::Launch("frozen policy has no learner buffers".into()))?;
         let ni = self.spec.nb / self.spec.ch;
         let o = self.spec.obs_stride;
+        // Keep the per-tile activations small alongside the 64x64 gradient accumulator.
+        // Every supported horizon has a multiple of 16 rows per block.
+        let rows = if A::TILE_NAME == "bf16" && self.h == 64 && o == 16 {
+            16
+        } else {
+            self.r
+        };
         let w2 = A::active_weights(&self.w2, &self.sh2);
         let w3 = A::active_weights(&self.w3, &self.sh3);
         let nc = self.spec.ch / 64;
@@ -433,8 +489,8 @@ impl<A: Elem> PolicyState<A> for MlpState<A> {
                     A::TILE_NAME,
                     A::TF32,
                     self.tb,
-                    self.r,
-                    self.nr,
+                    rows,
+                    self.tb / rows,
                     self.h,
                     o,
                     ni

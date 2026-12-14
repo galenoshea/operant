@@ -194,7 +194,12 @@ struct TimeoutSwitches(CooperativeSwitches);
 
 impl Env for TimeoutSwitches {
     fn spec(&self) -> EnvSpec {
-        self.0.spec().masked().final_observations()
+        let spec = self.0.spec();
+        if spec.critic_obs_dim == 0 {
+            EnvSpec::continuous(spec.num_envs, spec.obs_dim, 1).final_observations()
+        } else {
+            spec.masked().final_observations()
+        }
     }
 
     fn reset(&mut self, stream: &Arc<CudaStream>, io: &mut StepIo<'_>) -> Result<()> {
@@ -203,10 +208,14 @@ impl Env for TimeoutSwitches {
 
     fn record_step(&mut self, scope: &Scope, io: &mut StepIo<'_>) -> Result<()> {
         use cutile::prelude::*;
-        self.0.record_step(scope, io)?;
-        let final_obs = io.final_critic_obs.as_deref_mut().ok_or_else(|| {
-            operant::Error::Config("timeout fixture requires final critic observations".into())
-        })?;
+        // Every action times out and resets to the original switch cues.
+        let final_obs = io
+            .final_critic_obs
+            .as_deref_mut()
+            .or(io.final_obs.as_deref_mut())
+            .ok_or_else(|| {
+                operant::Error::Config("timeout fixture requires final observations".into())
+            })?;
         // SAFETY: both the critic and flag tensors have one row per slot, with 16 slots per block.
         unsafe {
             scope.record(timeout_fixture::timeout(
@@ -245,6 +254,34 @@ mod timeout_fixture {
         trunc.store(one);
         reward.store(one);
     }
+}
+
+#[test]
+fn continuous_local_critic_values_pre_reset_observations() {
+    if !cuda::gpu_available("continuous_local_critic_values_pre_reset_observations") {
+        return;
+    }
+    let stream = CudaContext::new(0).unwrap().new_stream().unwrap();
+    let cfg = PpoConfig {
+        agents: 256,
+        horizon: 16,
+        lr: 0.0,
+        ..PpoConfig::default()
+    }
+    .with_minibatch_agents(256);
+    let env = TimeoutSwitches(CooperativeSwitches::new(&stream, cfg.agents / 2, false).unwrap());
+    let mut ppo = Ppo::with_policy(&stream, cfg, env, Mlp::default()).unwrap();
+    let mut actor = HostPolicy::new(ppo.policy_weights(0).unwrap());
+    let mut value = |obs: [f32; 2]| actor.act_continuous_into(&obs, &mut [0.0]).unwrap();
+    let target = 1.0 + cfg.gamma * value([4.0, 0.0]);
+    let expected =
+        0.25 * ((value([-1.0, 1.0]) - target).powi(2) + (value([1.0, 1.0]) - target).powi(2));
+    ppo.iterate().unwrap();
+    let actual = ppo.read_stats().unwrap().value_loss;
+    assert!(
+        (actual - expected).abs() < 5e-4,
+        "GPU {actual}, CPU {expected}"
+    );
 }
 
 #[test]

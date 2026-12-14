@@ -10,12 +10,13 @@ use cutile::tile_kernel::CompileOptions;
 use super::checkpoint::{HIDDEN, ModelKind, PolicyWeights};
 use super::gpu::{
     B_BLK, BackwardCtx, Elem, ForwardCtx, FusedRolloutCtx, InferCtx, Policy, PolicyBuildSpec,
-    PolicyState, RBM, init_shadow,
+    PolicyState, RBM, TimeoutValue, init_shadow,
 };
 use crate::env::ROW;
 use crate::kernels::{
     copy_row, copy_w_all, dec_bwd, dec_fwd, enc_gru1_fwd, gru1_enc_bwd_fused, gru2_bwd_fused,
-    gru2_fwd, mingru_infer, muon_step_all, policy_step_bin, reduce_all_grads,
+    gru2_fwd, mingru_infer, mingru_infer_with_final, muon_step_all, policy_step_bin,
+    reduce_all_grads,
 };
 use crate::rng::Xoshiro256PlusPlus;
 use crate::{CudaStream, Error, GpuTensor, Result, tensor_from_host, tensor_to_host, zeros};
@@ -379,15 +380,30 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
         scope: &Scope,
         ctx: FusedRolloutCtx<'_, A>,
     ) -> Option<core::result::Result<(), DeviceError>> {
+        self.record_fused_step_with_final(scope, ctx, None)
+    }
+
+    fn fuses_timeout_values(&self) -> bool {
+        true
+    }
+
+    fn record_fused_step_with_final(
+        &mut self,
+        scope: &Scope,
+        ctx: FusedRolloutCtx<'_, A>,
+        final_obs: Option<&GpuTensor<f32>>,
+    ) -> Option<core::result::Result<(), DeviceError>> {
         if !self.uses_fused_rollout() {
             return None;
         }
+        let final_obs = final_obs.filter(|_| ctx.t > 0);
         let bg = RBM / B_BLK;
         let w = self
             .rollout_w
             .as_ref()
             .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
         // SAFETY: validated `agents % RBM == 0`, `obs_stride == ROW == 16`, `h == 32`, `n_actions == 2`.
+        // The optional successor matches obs and is supplied only when t > 0, in this same slot.
         let res = unsafe {
             scope.record(
                 policy_step_bin(
@@ -400,6 +416,7 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                     (&mut self.h2).partition([RBM, self.h]),
                     &*ctx.act,
                     ctx.obs,
+                    final_obs.unwrap_or(ctx.obs),
                     ctx.rew,
                     ctx.term,
                     ctx.trunc,
@@ -418,12 +435,65 @@ impl<A: Elem> PolicyState<A> for MinGruState<A> {
                     self.tb,
                     self.h,
                     ROW,
-                    ROW
+                    ROW,
+                    final_obs.is_some()
                 ])
                 .compile_options(CompileOptions::new().occupancy(A::POL_OCC)),
             )
         };
         Some(res.map(|_| ()))
+    }
+
+    fn record_infer_with_final(
+        &mut self,
+        scope: &Scope,
+        ctx: InferCtx<'_>,
+        previous: Option<TimeoutValue<'_>>,
+    ) -> core::result::Result<(), DeviceError> {
+        let Some(previous) = previous else {
+            return self.record_infer(scope, ctx);
+        };
+        let w = self
+            .rollout_w
+            .as_ref()
+            .unwrap_or_else(|| A::active_weights(&self.w_all, &self.shadow));
+        let bg = RBM / B_BLK;
+        // SAFETY: the two observations cover the same aligned policy slice. Each block owns
+        // RBM rows in the decoder and recurrent state and bg groups in this rollout's aux.
+        // The previous step and value column are within the validated horizon and decoder.
+        let op = unsafe {
+            mingru_infer_with_final(
+                ctx.dec_out.partition([RBM, ROW]),
+                (&mut self.h1).partition([RBM, self.h]),
+                (&mut self.h2).partition([RBM, self.h]),
+                previous.aux.partition([bg, self.tb, 8]),
+                ctx.obs,
+                previous.obs,
+                ctx.term,
+                ctx.trunc,
+                w,
+                ctx.row_b0,
+                previous.t,
+            )
+            .generics(crate::generics![
+                A::TILE_NAME,
+                A::TF32,
+                RBM,
+                self.h,
+                self.spec.obs_stride,
+                bg,
+                B_BLK,
+                self.tb,
+                previous.column,
+                ctx.update_state
+            ])
+        };
+        if self.h == HIDDEN {
+            scope.record(op.compile_options(CompileOptions::new().occupancy(A::POL_OCC)))?;
+        } else {
+            scope.record(op)?;
+        }
+        Ok(())
     }
 
     fn record_infer(

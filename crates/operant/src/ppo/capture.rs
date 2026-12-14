@@ -289,6 +289,14 @@ pub(super) fn capture<E: Env, M: Policy, A: Elem>(
             frozen_critic,
         });
     }
+    // Only custom policies using separate final inference need an all-zero reset mask.
+    if cx.io.final_obs.is_some()
+        && policies.iter().zip(&hp.slices).any(|(policy, slice)| {
+            !slice.frozen && policy.critic.is_none() && !policy.actor.fuses_timeout_values()
+        })
+    {
+        cx.io.no_reset = Some(zeros(stream, &[hp.cfg.agents, 1])?);
+    }
     let mut scratch = LearnerScratch::<A>::new(stream, hp)?;
     let alloc_slot_mask = hp.uses_action_mask;
 

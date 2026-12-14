@@ -184,6 +184,15 @@ mod gpu {
         pub mask: &'a GpuTensor<f32>,
     }
 
+    /// Completed transition whose value must be recorded before the next environment step.
+    #[derive(Debug)]
+    pub struct TimeoutValue<'a> {
+        pub(crate) obs: &'a GpuTensor<f32>,
+        pub(crate) aux: &'a mut GpuTensor<f32>,
+        pub(crate) t: i32,
+        pub(crate) column: usize,
+    }
+
     /// Device buffers passed into [`PolicyState::record_infer`].
     #[derive(Debug)]
     pub struct InferCtx<'a> {
@@ -334,6 +343,34 @@ mod gpu {
             false
         }
 
+        /// Whether rollout inference also writes the preceding timeout value into rollout aux.
+        #[doc(hidden)]
+        fn fuses_timeout_values(&self) -> bool {
+            false
+        }
+
+        /// Fused action sampling with an optional previous pre-reset observation.
+        #[doc(hidden)]
+        fn record_fused_step_with_final(
+            &mut self,
+            scope: &Scope,
+            ctx: FusedRolloutCtx<'_, A>,
+            _final_obs: Option<&GpuTensor<f32>>,
+        ) -> Option<core::result::Result<(), DeviceError>> {
+            self.record_fused_rollout_step(scope, ctx)
+        }
+
+        /// Infer the current observation and optionally value the previous pre-reset successor.
+        #[doc(hidden)]
+        fn record_infer_with_final(
+            &mut self,
+            scope: &Scope,
+            ctx: InferCtx<'_>,
+            _previous: Option<TimeoutValue<'_>>,
+        ) -> core::result::Result<(), DeviceError> {
+            self.record_infer(scope, ctx)
+        }
+
         /// Optional single-kernel fused rollout step (inference + sampling + stats + recording).
         /// Returning `None` runs [`Self::record_infer`] followed by `Ppo`'s built-in masked categorical sampler.
         fn record_fused_rollout_step(
@@ -401,6 +438,8 @@ mod gpu {
     pub(super) const B_BLK: usize = 4;
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) use gpu::TimeoutValue;
 #[cfg(feature = "cuda")]
 pub use gpu::{
     BackwardCtx, Elem, ForwardCtx, FusedRolloutCtx, InferCtx, Policy, PolicyBuildSpec, PolicyState,

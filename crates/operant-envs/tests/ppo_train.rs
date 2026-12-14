@@ -140,9 +140,14 @@ fn cartpole_timeout_values_use_the_live_recurrent_history() {
     .with_minibatch_agents(256);
     let start = [0.65, 0.2, 0.12, 0.6];
     let mut state = vec![0.0; cfg.agents * 16];
-    for slot in state.as_chunks_mut::<16>().0 {
+    for (i, slot) in state.as_chunks_mut::<16>().0.iter_mut().enumerate() {
         slot[..4].copy_from_slice(&start);
-        slot[4] = 199.0;
+        // One isolated timeout in each of two different blocks, a step apart.
+        slot[4] = match i {
+            0 => 199.0,
+            17 => 198.0,
+            _ => 0.0,
+        };
     }
     let env = CartPole::from_state(&stream, &state).unwrap();
     let mut ppo = Ppo::with_policy(&stream, cfg, env, MinGru::default()).unwrap();
@@ -174,4 +179,19 @@ fn cartpole_timeout_values_use_the_live_recurrent_history() {
     );
     let next = policy.forward_into(transition.obs_row(0), &mut [], true);
     assert!((aux[4 * 8 + 2] - next).abs() < 5e-4);
+
+    // Slot 17 is lane 1 of group 4 in the block-time-major rollout.
+    let row = |t: usize| &aux[((4 * cfg.horizon + t) * 4 + 1) * 8..][..8];
+    let mut obs = start;
+    for t in 0..2 {
+        let value = policy.forward_into(&obs, &mut [], t == 0);
+        assert!((row(t)[2] - value).abs() < 5e-4);
+        let (successor, failed) = cartpole_step(obs, row(t)[0] as u32);
+        assert!(!failed);
+        obs = successor;
+    }
+    assert_eq!(row(1)[5], 0.0);
+    assert_eq!(row(2)[5], 1.0);
+    let expected = policy.forward_into(&obs, &mut [], false);
+    assert!((row(1)[6] - expected).abs() < 5e-4);
 }

@@ -14,10 +14,12 @@ mod util;
 pub use crate::generics;
 pub(crate) use critic::{merge_critic_values, record_critic_step, split_critic_gradients};
 
+pub(crate) use mingru::mingru_infer_with_final;
 pub use mingru::{
     dec_bwd, dec_fwd, enc_gru1_fwd, gru1_enc_bwd_fused, gru2_bwd_fused, gru2_fwd, mingru_infer,
     policy_step_bin,
 };
+pub(crate) use mlp::mlp_infer_with_final;
 pub use mlp::{mlp_bwd, mlp_fwd, mlp_infer, mlp_muon_mat, mlp_reduce_mat};
 pub use muon::{copy_w_all, muon_step_all, reduce_all_grads};
 pub use ppo_loss::{

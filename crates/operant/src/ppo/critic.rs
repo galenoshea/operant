@@ -11,6 +11,7 @@ use crate::env::{EnvLayout, ROW, Scope};
 use crate::kernels::{merge_critic_values, record_critic_step, split_critic_gradients};
 use crate::policy::{
     Elem, InferCtx, Mlp, MlpState, ModelKind, Policy, PolicyBuildSpec, PolicyState, PolicyWeights,
+    TimeoutValue,
 };
 use crate::{CudaStream, GpuTensor, Result, zeros};
 
@@ -73,11 +74,12 @@ impl<A: Elem> CentralCritic<A> {
         scope: &Scope,
         io: &'a StepTensors,
         row_b0: i32,
+        previous: Option<TimeoutValue<'_>>,
     ) -> core::result::Result<&'a GpuTensor<f32>, DeviceError> {
         let obs = io.critic_obs.as_ref().ok_or_else(|| {
             DeviceError::Launch("centralized critic observation buffer is missing".into())
         })?;
-        self.model.record_infer(
+        self.model.record_infer_with_final(
             scope,
             InferCtx {
                 row_b0,
@@ -88,6 +90,7 @@ impl<A: Elem> CentralCritic<A> {
                 update_state: false,
                 cutoff: None,
             },
+            previous,
         )?;
         Ok(obs)
     }
@@ -101,9 +104,20 @@ impl<A: Elem> CentralCritic<A> {
         t: i32,
         row_b0: i32,
         slot_obs: &mut GpuTensor<A>,
+        aux: &mut GpuTensor<f32>,
         actor_dec: &mut GpuTensor<f32>,
     ) -> DevResult {
-        let obs = self.record_infer(scope, io, row_b0)?;
+        let previous = io
+            .final_obs
+            .as_ref()
+            .filter(|_| t > 0)
+            .map(|obs| TimeoutValue {
+                obs,
+                aux,
+                t: t - 1,
+                column: VALUE_COL,
+            });
+        let obs = self.record_infer(scope, io, row_b0, previous)?;
         let bg = RBM / B_BLK;
         // SAFETY: row_b0 selects the same validated aligned policy slice as actor inference.
         // Both decoders have one 16-wide row per policy slot, and t is inside this rollout.

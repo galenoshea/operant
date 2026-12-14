@@ -21,7 +21,72 @@ mod mlp_k {
         }
     }
 
-    /// Spill-free rollout step for binary action spaces (`n_act == 2`, honoring `mask[A, 0..2]`):
+    fn mlp_decode<E: ElementType, const TF32: bool, const BM: i32, const H: i32, const O: i32>(
+        obs: &Tensor<f32, { [-1, O] }>,
+        w1: &Tensor<E, { [O, H] }>,
+        w2: &Tensor<E, { [H, H] }>,
+        w3: &Tensor<E, { [H, 16] }>,
+        rb: i32,
+    ) -> Tile<f32, { [BM, 16] }> {
+        let o_f: Tile<f32, { [BM, O] }> = obs.partition(shape![BM, O]).load([rb, 0i32]);
+        let o_e: Tile<E, { [BM, O] }> = convert_tile(o_f);
+        let w1_t: Tile<E, { [O, H] }> = w1.partition(shape![O, H]).load([0i32, 0i32]);
+        let w2_t: Tile<E, { [H, H] }> = w2.partition(shape![H, H]).load([0i32, 0i32]);
+        let w3_t: Tile<E, { [H, 16] }> = w3.partition(shape![H, 16]).load([0i32, 0i32]);
+        let zh: Tile<f32, { [BM, H] }> = constant(0.0f32, shape![BM, H]);
+        let oneh: Tile<f32, { [BM, H] }> = constant(1.0f32, shape![BM, H]);
+        let nlh: Tile<f32, { [BM, H] }> = constant(-1.442_695f32, shape![BM, H]);
+        let zd: Tile<f32, { [BM, 16] }> = constant(0.0f32, shape![BM, 16]);
+
+        let z1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, O>(o_e, w1_t, zh);
+        let a1: Tile<E, { [BM, H] }> = convert_tile(z1 / (oneh + exp2(z1 * nlh, ftz::Enabled)));
+        let z2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(a1, w2_t, zh);
+        let a2: Tile<E, { [BM, H] }> = convert_tile(z2 / (oneh + exp2(z2 * nlh, ftz::Enabled)));
+        mma_acc::<E, TF32, BM, 16, H>(a2, w3_t, zd)
+    }
+
+    /// Infer the current observation and, only for blocks with a timeout, the preceding successor.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn mlp_infer_with_final<
+        E: ElementType,
+        const TF32: bool,
+        const BM: i32,
+        const H: i32,
+        const O: i32,
+        const BG: i32,
+        const B: i32,
+        const TB: i32,
+        const VALUE: i32,
+    >(
+        dec_out: &mut Tensor<f32, { [BM, 16] }>,
+        aux: &mut Tensor<f32, { [BG, TB, 8] }>,
+        obs: &Tensor<f32, { [-1, O] }>,
+        final_obs: &Tensor<f32, { [-1, O] }>,
+        term: &Tensor<f32, { [-1, 1] }>,
+        trunc: &Tensor<f32, { [-1, 1] }>,
+        w1: &Tensor<E, { [O, H] }>,
+        w2: &Tensor<E, { [H, H] }>,
+        w3: &Tensor<E, { [H, 16] }>,
+        row_b0: i32,
+        previous: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let rb = row_b0 + pid.0;
+        let flags = shape![BM, 1];
+        let tm = term.partition(flags).load([rb, 0i32]);
+        let tr = trunc.partition(flags).load([rb, 0i32]);
+        let cutoff: Tile<f32, { [BM] }> = (tr - tm).reshape(shape![BM]);
+        let active: Tile<f32, { [] }> = reduce_max(cutoff, 0i32);
+        let active: f32 = tile_to_scalar(active);
+        if active > 0.0f32 {
+            let d = mlp_decode::<E, TF32, BM, H, O>(final_obs, w1, w2, w3, rb);
+            let v: Tile<f32, { [BM, 1] }> =
+                extract(d, [scalar_to_tile(0i32), scalar_to_tile(VALUE)]);
+            aux.partition_mut(shape![BG, B, 1])
+                .store(v.reshape(shape![BG, B, 1]), [0i32, previous, 6i32]);
+        }
+        dec_out.store(mlp_decode::<E, TF32, BM, H, O>(obs, w1, w2, w3, rb));
+    }
 
     /// Single-step 2-layer SiLU MLP inference (`obs [A, O] -> dec [A, 16]`).
     #[cutile::entry(unchecked_accesses = true)]
@@ -56,22 +121,13 @@ mod mlp_k {
             true
         };
         if active {
-            let o_f: Tile<f32, { [BM, O] }> =
-                obs.partition(shape![BM, O]).load([row_b0 + pid.0, 0i32]);
-            let o_e: Tile<E, { [BM, O] }> = convert_tile(o_f);
-            let w1_t: Tile<E, { [O, H] }> = w1.partition(shape![O, H]).load([0i32, 0i32]);
-            let w2_t: Tile<E, { [H, H] }> = w2.partition(shape![H, H]).load([0i32, 0i32]);
-            let w3_t: Tile<E, { [H, 16] }> = w3.partition(shape![H, 16]).load([0i32, 0i32]);
-            let zh: Tile<f32, { [BM, H] }> = constant(0.0f32, shape![BM, H]);
-            let oneh: Tile<f32, { [BM, H] }> = constant(1.0f32, shape![BM, H]);
-            let nlh: Tile<f32, { [BM, H] }> = constant(-1.442_695f32, shape![BM, H]);
-            let zd: Tile<f32, { [BM, 16] }> = constant(0.0f32, shape![BM, 16]);
-
-            let z1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, O>(o_e, w1_t, zh);
-            let a1: Tile<E, { [BM, H] }> = convert_tile(z1 / (oneh + exp2(z1 * nlh, ftz::Enabled)));
-            let z2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(a1, w2_t, zh);
-            let a2: Tile<E, { [BM, H] }> = convert_tile(z2 / (oneh + exp2(z2 * nlh, ftz::Enabled)));
-            dec_out.store(mma_acc::<E, TF32, BM, 16, H>(a2, w3_t, zd));
+            dec_out.store(mlp_decode::<E, TF32, BM, H, O>(
+                obs,
+                w1,
+                w2,
+                w3,
+                row_b0 + pid.0,
+            ));
         }
     }
 

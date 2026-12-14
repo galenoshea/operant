@@ -21,87 +21,35 @@ mod mingru_k {
         }
     }
 
-    /// Spill-free rollout step for binary action spaces (`n_act == 2`, honoring `mask[A, 0..2]`):
-
-    /// `BM = 16` agents (`BG = 4` groups of `B = 4`), compact `[A, 8]` `pst`, compile-time column extracts.
-    #[cutile::entry(unchecked_accesses = true)]
-    pub unsafe fn policy_step_bin<
+    fn decode_step<
         E: ElementType,
         const TF32: bool,
         const BM: i32,
-        const BG: i32,
-        const B: i32,
-        const TB: i32,
         const H: i32,
         const O: i32,
         const D: i32,
     >(
-        obs_out: &mut Tensor<E, { [BG, TB, O] }>,
-        aux_out: &mut Tensor<f32, { [BG, TB, 8] }>,
-        term_out: &mut Tensor<E, { [BG, TB, 1] }>,
-        pst_io: &mut Tensor<f32, { [BM, 8] }>,
-        step_io: &mut Tensor<i32, { [BM, 1] }>,
-        h1_io: &mut Tensor<E, { [BM, H] }>,
-        h2_io: &mut Tensor<E, { [BM, H] }>,
-        act_out: &Tensor<f32, { [-1, 1] }>,
-        obs: &Tensor<f32, { [-1, O] }>,
-        rew: &Tensor<f32, { [-1, 1] }>,
-        term: &Tensor<f32, { [-1, 1] }>,
-        trunc: &Tensor<f32, { [-1, 1] }>,
-        mask: &Tensor<f32, { [-1, D] }>,
+        o_e: Tile<E, { [BM, O] }>,
+        h1_f: Tile<f32, { [BM, H] }>,
+        h2_f: Tile<f32, { [BM, H] }>,
+        keep: Tile<f32, { [BM, H] }>,
         w_all: &Tensor<E, { [16, H, H] }>,
-        t: i32,
-        row_b0: i32,
-        rng_seed: i32,
+    ) -> (
+        Tile<f32, { [BM, D] }>,
+        Tile<f32, { [BM, H] }>,
+        Tile<f32, { [BM, H] }>,
     ) {
-        let pid: (i32, i32, i32) = get_tile_block_id();
-        let rb = row_b0 + pid.0;
-        let c1 = shape![BM, 1];
         let ph = shape![BM, H];
         let pd = shape![BM, D];
-        let o: Tile<f32, { [BM, O] }> = obs.partition(shape![BM, O]).load([rb, 0i32]);
-        let r: Tile<f32, { [BM, 1] }> = rew.partition(c1).load([rb, 0i32]);
-        let tm: Tile<f32, { [BM, 1] }> = term.partition(c1).load([rb, 0i32]);
-        let tr: Tile<f32, { [BM, 1] }> = trunc.partition(c1).load([rb, 0i32]);
-        let mk2: Tile<f32, { [BM, 2] }> = mask.partition(shape![BM, 2]).load([rb, 0i32]);
-        let st: Tile<f32, { [BM, 8] }> = load_tile_mut(pst_io);
-        let step_i: Tile<i32, { [BM, 1] }> = load_tile_mut(step_io);
-        let row = scalar_to_tile(0i32);
-        let tick: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(1i32)]);
-        let ep_ret: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(2i32)]);
-        let len_sum: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(4i32)]);
-        let ep_cnt: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(5i32)]);
-        let ret_sum: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(6i32)]);
-
-        let zero: Tile<f32, { [BM, 1] }> = constant(0.0f32, c1);
-        let one: Tile<f32, { [BM, 1] }> = constant(1.0f32, c1);
-        let half1: Tile<f32, { [BM, 1] }> = constant(0.5f32, c1);
-        let neg1: Tile<f32, { [BM, 1] }> = constant(-1.0e30f32, c1);
-        let log2e1: Tile<f32, { [BM, 1] }> = constant(1.442_695f32, c1);
         let zeroh: Tile<f32, { [BM, H] }> = constant(0.0f32, ph);
         let oneh: Tile<f32, { [BM, H] }> = constant(1.0f32, ph);
         let halfh: Tile<f32, { [BM, H] }> = constant(0.5f32, ph);
         let nlog2e_h: Tile<f32, { [BM, H] }> = constant(-1.442_695f32, ph);
         let zerod: Tile<f32, { [BM, D] }> = constant(0.0f32, pd);
 
-        let done: Tile<f32, { [BM, 1] }> = max_tile(tm, tr);
-        let live: Tile<f32, { [BM, 1] }> = one - done;
-        let ret_n: Tile<f32, { [BM, 1] }> = ep_ret + r;
-        let ret_sum_n: Tile<f32, { [BM, 1] }> = ret_sum + done * ret_n;
-        let len_sum_n: Tile<f32, { [BM, 1] }> = len_sum + done * tick;
-        let ep_cnt_n: Tile<f32, { [BM, 1] }> = ep_cnt + done;
-        let ep_ret_n: Tile<f32, { [BM, 1] }> = live * ret_n;
-        let tick_n: Tile<f32, { [BM, 1] }> = live * tick + one;
-
-        let keep: Tile<f32, { [BM, H] }> = (one - done).broadcast(ph);
-        let h1_0: Tile<E, { [BM, H] }> = load_tile_mut(h1_io);
-        let h2_0: Tile<E, { [BM, H] }> = load_tile_mut(h2_io);
-        let h1_f: Tile<f32, { [BM, H] }> = convert_tile(h1_0);
-        let h2_f: Tile<f32, { [BM, H] }> = convert_tile(h2_0);
         let mut h1: Tile<f32, { [BM, H] }> = h1_f * keep;
         let mut h2: Tile<f32, { [BM, H] }> = h2_f * keep;
 
-        let o_e: Tile<E, { [BM, O] }> = convert_tile(o);
         let we: Tile<E, { [O, H] }> = w_all
             .partition(shape![1, O, H])
             .load([8i32, 0i32, 0i32])
@@ -144,6 +92,134 @@ mod mingru_k {
             .reshape(shape![H, D]);
         let x2_e: Tile<E, { [BM, H] }> = convert_tile(x2);
         let dec: Tile<f32, { [BM, D] }> = mma_acc::<E, TF32, BM, D, H>(x2_e, wd, zerod);
+
+        (dec, h1, h2)
+    }
+
+    // The pre-reset successor uses the live history but must never advance it.
+    fn record_timeout<
+        E: ElementType,
+        const TF32: bool,
+        const BM: i32,
+        const BG: i32,
+        const B: i32,
+        const TB: i32,
+        const H: i32,
+        const O: i32,
+        const D: i32,
+        const VALUE: i32,
+    >(
+        aux: &mut Tensor<f32, { [BG, TB, 8] }>,
+        final_obs: &Tensor<f32, { [-1, O] }>,
+        w_all: &Tensor<E, { [16, H, H] }>,
+        h1: Tile<f32, { [BM, H] }>,
+        h2: Tile<f32, { [BM, H] }>,
+        cutoff: Tile<f32, { [BM, 1] }>,
+        rb: i32,
+        t: i32,
+    ) {
+        let rows: Tile<f32, { [BM] }> = cutoff.reshape(shape![BM]);
+        let active: Tile<f32, { [] }> = reduce_max(rows, 0i32);
+        let active: f32 = tile_to_scalar(active);
+        if active > 0.0f32 {
+            let successor = final_obs.partition(shape![BM, O]).load([rb, 0i32]);
+            let successor_e: Tile<E, { [BM, O] }> = convert_tile(successor);
+            let ones: Tile<f32, { [BM, H] }> = constant(1.0f32, shape![BM, H]);
+            let (d, _, _) = decode_step::<E, TF32, BM, H, O, D>(successor_e, h1, h2, ones, w_all);
+            let value: Tile<f32, { [BM, 1] }> =
+                extract(d, [scalar_to_tile(0i32), scalar_to_tile(VALUE)]);
+            aux.partition_mut(shape![BG, B, 1])
+                .store(value.reshape(shape![BG, B, 1]), [0i32, t, 6i32]);
+        }
+    }
+
+    /// Spill-free rollout step for binary action spaces (`n_act == 2`, honoring `mask[A, 0..2]`):
+
+    /// `BM = 16` agents (`BG = 4` groups of `B = 4`), compact `[A, 8]` `pst`, compile-time column extracts.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn policy_step_bin<
+        E: ElementType,
+        const TF32: bool,
+        const BM: i32,
+        const BG: i32,
+        const B: i32,
+        const TB: i32,
+        const H: i32,
+        const O: i32,
+        const D: i32,
+        const EXACT: bool,
+    >(
+        obs_out: &mut Tensor<E, { [BG, TB, O] }>,
+        aux_out: &mut Tensor<f32, { [BG, TB, 8] }>,
+        term_out: &mut Tensor<E, { [BG, TB, 1] }>,
+        pst_io: &mut Tensor<f32, { [BM, 8] }>,
+        step_io: &mut Tensor<i32, { [BM, 1] }>,
+        h1_io: &mut Tensor<E, { [BM, H] }>,
+        h2_io: &mut Tensor<E, { [BM, H] }>,
+        act_out: &Tensor<f32, { [-1, 1] }>,
+        obs: &Tensor<f32, { [-1, O] }>,
+        final_obs: &Tensor<f32, { [-1, O] }>,
+        rew: &Tensor<f32, { [-1, 1] }>,
+        term: &Tensor<f32, { [-1, 1] }>,
+        trunc: &Tensor<f32, { [-1, 1] }>,
+        mask: &Tensor<f32, { [-1, D] }>,
+        w_all: &Tensor<E, { [16, H, H] }>,
+        t: i32,
+        row_b0: i32,
+        rng_seed: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let rb = row_b0 + pid.0;
+        let c1 = shape![BM, 1];
+        let ph = shape![BM, H];
+
+        let o: Tile<f32, { [BM, O] }> = obs.partition(shape![BM, O]).load([rb, 0i32]);
+        let r: Tile<f32, { [BM, 1] }> = rew.partition(c1).load([rb, 0i32]);
+        let tm: Tile<f32, { [BM, 1] }> = term.partition(c1).load([rb, 0i32]);
+        let tr: Tile<f32, { [BM, 1] }> = trunc.partition(c1).load([rb, 0i32]);
+        let mk2: Tile<f32, { [BM, 2] }> = mask.partition(shape![BM, 2]).load([rb, 0i32]);
+        let st: Tile<f32, { [BM, 8] }> = load_tile_mut(pst_io);
+        let step_i: Tile<i32, { [BM, 1] }> = load_tile_mut(step_io);
+        let row = scalar_to_tile(0i32);
+        let tick: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(1i32)]);
+        let ep_ret: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(2i32)]);
+        let len_sum: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(4i32)]);
+        let ep_cnt: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(5i32)]);
+        let ret_sum: Tile<f32, { [BM, 1] }> = extract(st, [row, scalar_to_tile(6i32)]);
+
+        let zero: Tile<f32, { [BM, 1] }> = constant(0.0f32, c1);
+        let one: Tile<f32, { [BM, 1] }> = constant(1.0f32, c1);
+        let half1: Tile<f32, { [BM, 1] }> = constant(0.5f32, c1);
+        let neg1: Tile<f32, { [BM, 1] }> = constant(-1.0e30f32, c1);
+        let log2e1: Tile<f32, { [BM, 1] }> = constant(1.442_695f32, c1);
+        let done: Tile<f32, { [BM, 1] }> = max_tile(tm, tr);
+        let live: Tile<f32, { [BM, 1] }> = one - done;
+        let ret_n: Tile<f32, { [BM, 1] }> = ep_ret + r;
+        let ret_sum_n: Tile<f32, { [BM, 1] }> = ret_sum + done * ret_n;
+        let len_sum_n: Tile<f32, { [BM, 1] }> = len_sum + done * tick;
+        let ep_cnt_n: Tile<f32, { [BM, 1] }> = ep_cnt + done;
+        let ep_ret_n: Tile<f32, { [BM, 1] }> = live * ret_n;
+        let tick_n: Tile<f32, { [BM, 1] }> = live * tick + one;
+
+        let keep: Tile<f32, { [BM, H] }> = (one - done).broadcast(ph);
+        let h1_0: Tile<E, { [BM, H] }> = load_tile_mut(h1_io);
+        let h2_0: Tile<E, { [BM, H] }> = load_tile_mut(h2_io);
+        let h1_f: Tile<f32, { [BM, H] }> = convert_tile(h1_0);
+        let h2_f: Tile<f32, { [BM, H] }> = convert_tile(h2_0);
+        if EXACT {
+            record_timeout::<E, TF32, BM, BG, B, TB, H, O, D, 2>(
+                aux_out,
+                final_obs,
+                w_all,
+                h1_f,
+                h2_f,
+                tr - tm,
+                rb,
+                t - 1i32,
+            );
+        }
+        let o_e: Tile<E, { [BM, O] }> = convert_tile(o);
+        let (dec, h1, h2) = decode_step::<E, TF32, BM, H, O, D>(o_e, h1_f, h2_f, keep, w_all);
 
         let l0_raw: Tile<f32, { [BM, 1] }> = extract(dec, [row, scalar_to_tile(0i32)]);
         let l1_raw: Tile<f32, { [BM, 1] }> = extract(dec, [row, scalar_to_tile(1i32)]);
@@ -889,6 +965,62 @@ mod mingru_k {
         dwe_o.store((acc_e * keep2).reshape(shape![1, O, H]));
     }
 
+    /// General recurrent rollout and read-only horizon bootstrap with an exact timeout value.
+    #[cutile::entry(unchecked_accesses = true)]
+    pub unsafe fn mingru_infer_with_final<
+        E: ElementType,
+        const TF32: bool,
+        const BM: i32,
+        const H: i32,
+        const O: i32,
+        const BG: i32,
+        const B: i32,
+        const TB: i32,
+        const VALUE: i32,
+        const UPDATE_H: bool,
+    >(
+        dec_out: &mut Tensor<f32, { [BM, 16] }>,
+        h1_io: &mut Tensor<E, { [BM, H] }>,
+        h2_io: &mut Tensor<E, { [BM, H] }>,
+        aux: &mut Tensor<f32, { [BG, TB, 8] }>,
+        obs: &Tensor<f32, { [-1, O] }>,
+        final_obs: &Tensor<f32, { [-1, O] }>,
+        term: &Tensor<f32, { [-1, 1] }>,
+        trunc: &Tensor<f32, { [-1, 1] }>,
+        w_all: &Tensor<E, { [16, H, H] }>,
+        row_b0: i32,
+        previous: i32,
+    ) {
+        let pid: (i32, i32, i32) = get_tile_block_id();
+        let rb = row_b0 + pid.0;
+        let tm = term.partition(shape![BM, 1]).load([rb, 0i32]);
+        let tr = trunc.partition(shape![BM, 1]).load([rb, 0i32]);
+        let h1_f: Tile<f32, { [BM, H] }> = convert_tile(load_tile_mut(h1_io));
+        let h2_f: Tile<f32, { [BM, H] }> = convert_tile(load_tile_mut(h2_io));
+        record_timeout::<E, TF32, BM, BG, B, TB, H, O, 16, VALUE>(
+            aux,
+            final_obs,
+            w_all,
+            h1_f,
+            h2_f,
+            tr - tm,
+            rb,
+            previous,
+        );
+        let o = obs.partition(shape![BM, O]).load([rb, 0i32]);
+        let o_e: Tile<E, { [BM, O] }> = convert_tile(o);
+        let one: Tile<f32, { [BM, 1] }> = constant(1.0f32, shape![BM, 1]);
+        let keep: Tile<f32, { [BM, H] }> = (one - max_tile(tm, tr)).broadcast(shape![BM, H]);
+        let (dec, h1, h2) = decode_step::<E, TF32, BM, H, O, 16>(o_e, h1_f, h2_f, keep, w_all);
+        dec_out.store(dec);
+        if UPDATE_H {
+            let h1_o: Tile<E, { [BM, H] }> = convert_tile(h1);
+            let h2_o: Tile<E, { [BM, H] }> = convert_tile(h2);
+            h1_io.store(h1_o);
+            h2_io.store(h2_o);
+        }
+    }
+
     /// Used when `MinGru` runs outside the specialized binary fast path (multi-action, masked, `O > 16`, or `H > 32`).
     #[cutile::entry(unchecked_accesses = true)]
     pub unsafe fn mingru_infer<
@@ -927,62 +1059,14 @@ mod mingru_k {
             let zero: Tile<f32, { [BM, 1] }> = constant(0.0f32, shape![BM, 1]);
             let done: Tile<f32, { [BM, 1] }> = if FINAL { zero } else { max_tile(tm, tr) };
             let one1: Tile<f32, { [BM, 1] }> = constant(1.0f32, shape![BM, 1]);
-            let zeroh: Tile<f32, { [BM, H] }> = constant(0.0f32, shape![BM, H]);
-            let oneh: Tile<f32, { [BM, H] }> = constant(1.0f32, shape![BM, H]);
-            let halfh: Tile<f32, { [BM, H] }> = constant(0.5f32, shape![BM, H]);
-            let nlog2e_h: Tile<f32, { [BM, H] }> = constant(-1.442_695f32, shape![BM, H]);
-            let zerod: Tile<f32, { [BM, 16] }> = constant(0.0f32, shape![BM, 16]);
-
             let keep: Tile<f32, { [BM, H] }> = (one1 - done).broadcast(shape![BM, H]);
             let h1_raw: Tile<E, { [BM, H] }> = load_tile_mut(h1_io);
             let h2_raw: Tile<E, { [BM, H] }> = load_tile_mut(h2_io);
             let h1_f: Tile<f32, { [BM, H] }> = convert_tile(h1_raw);
             let h2_f: Tile<f32, { [BM, H] }> = convert_tile(h2_raw);
-            let mut h1: Tile<f32, { [BM, H] }> = h1_f * keep;
-            let mut h2: Tile<f32, { [BM, H] }> = h2_f * keep;
-
             let o_e: Tile<E, { [BM, O] }> = convert_tile(o);
-            let we: Tile<E, { [O, H] }> = w_all
-                .partition(shape![1, O, H])
-                .load([8i32, 0i32, 0i32])
-                .reshape(shape![O, H]);
-            let enc: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, O>(o_e, we, zeroh);
-
-            let pwg = w_all.partition(shape![1, H, H]);
-            let wg1_h: Tile<E, { [H, H] }> = pwg.load([0i32, 0i32, 0i32]).reshape(shape![H, H]);
-            let wg1_g: Tile<E, { [H, H] }> = pwg.load([1i32, 0i32, 0i32]).reshape(shape![H, H]);
-            let wg1_p: Tile<E, { [H, H] }> = pwg.load([2i32, 0i32, 0i32]).reshape(shape![H, H]);
-            let enc_e: Tile<E, { [BM, H] }> = convert_tile(enc);
-            let hid1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(enc_e, wg1_h, zeroh);
-            let gat1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(enc_e, wg1_g, zeroh);
-            let prj1: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(enc_e, wg1_p, zeroh);
-            let z1: Tile<f32, { [BM, H] }> = oneh / (oneh + exp2(gat1 * nlog2e_h, ftz::Enabled));
-            let s1: Tile<f32, { [BM, H] }> = oneh / (oneh + exp2(prj1 * nlog2e_h, ftz::Enabled));
-            let sg1: Tile<f32, { [BM, H] }> = oneh / (oneh + exp2(hid1 * nlog2e_h, ftz::Enabled));
-            let ht1: Tile<f32, { [BM, H] }> = select(ge_tile(hid1, zeroh), hid1 + halfh, sg1);
-            h1 = h1 + z1 * (ht1 - h1);
-            let x1: Tile<f32, { [BM, H] }> = s1 * h1 + (oneh - s1) * enc;
-
-            let wg2_h: Tile<E, { [H, H] }> = pwg.load([4i32, 0i32, 0i32]).reshape(shape![H, H]);
-            let wg2_g: Tile<E, { [H, H] }> = pwg.load([5i32, 0i32, 0i32]).reshape(shape![H, H]);
-            let wg2_p: Tile<E, { [H, H] }> = pwg.load([6i32, 0i32, 0i32]).reshape(shape![H, H]);
-            let x1_e: Tile<E, { [BM, H] }> = convert_tile(x1);
-            let hid2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(x1_e, wg2_h, zeroh);
-            let gat2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(x1_e, wg2_g, zeroh);
-            let prj2: Tile<f32, { [BM, H] }> = mma_acc::<E, TF32, BM, H, H>(x1_e, wg2_p, zeroh);
-            let z2: Tile<f32, { [BM, H] }> = oneh / (oneh + exp2(gat2 * nlog2e_h, ftz::Enabled));
-            let s2: Tile<f32, { [BM, H] }> = oneh / (oneh + exp2(prj2 * nlog2e_h, ftz::Enabled));
-            let sg2: Tile<f32, { [BM, H] }> = oneh / (oneh + exp2(hid2 * nlog2e_h, ftz::Enabled));
-            let ht2: Tile<f32, { [BM, H] }> = select(ge_tile(hid2, zeroh), hid2 + halfh, sg2);
-            h2 = h2 + z2 * (ht2 - h2);
-            let x2: Tile<f32, { [BM, H] }> = s2 * h2 + (oneh - s2) * x1;
-
-            let wd: Tile<E, { [H, 16] }> = w_all
-                .partition(shape![1, H, 16])
-                .load([12i32, 0i32, 0i32])
-                .reshape(shape![H, 16]);
-            let x2_e: Tile<E, { [BM, H] }> = convert_tile(x2);
-            let dec_v: Tile<f32, { [BM, 16] }> = mma_acc::<E, TF32, BM, 16, H>(x2_e, wd, zerod);
+            let (dec_v, h1, h2) =
+                decode_step::<E, TF32, BM, H, O, 16>(o_e, h1_f, h2_f, keep, w_all);
             dec_out.store(dec_v);
             if UPDATE_H {
                 let h1_o: Tile<E, { [BM, H] }> = convert_tile(h1);
