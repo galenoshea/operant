@@ -77,3 +77,8 @@ required-features = ["cuda"]
 [[example]]
 name = "multi_discrete"
 required-features = ["cuda"]
+
+[[bench]]
+name = "learning"
+harness = false
+required-features = ["cuda"]
