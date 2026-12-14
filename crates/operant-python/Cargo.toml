@@ -1,0 +1,27 @@
+[package]
+name = "operant-python"
+description = "Optional Python interface to Operant training and CPU policy inference"
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[features]
+default = []
+python = ["dep:pyo3", "dep:operant"]
+cuda = ["python", "operant/cuda", "dep:operant-envs", "operant-envs/cuda"]
+
+[dependencies]
+operant = { workspace = true, optional = true }
+operant-envs = { path = "../operant-envs", default-features = false, optional = true }
+pyo3 = { version = "0.30.1", features = ["abi3-py310"], optional = true }

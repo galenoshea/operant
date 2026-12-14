@@ -1,0 +1,21 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "operant-rl"
+requires-python = ">=3.10"
+description = "Batch CPU inference and optional CUDA PPO training in Rust"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-APACHE", "LICENSE-MIT"]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/galenoshea/operant"
+
+[tool.maturin]
+module-name = "operant._native"
+python-source = "python"
+features = ["python"]
+profile = "python"
+locked = true

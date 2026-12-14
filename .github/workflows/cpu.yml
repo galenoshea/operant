@@ -33,3 +33,13 @@ jobs:
           tree=$(cargo tree --locked -p operant --no-default-features --edges normal,build)
           echo "$tree"
           [[ "$tree" == operant\ v* && "$tree" != *$'\n'* ]]
+
+      - name: Test the installed CPU extension
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python3 -m pip install --only-binary=:all: maturin==1.16.0
+          scripts/build-wheel.sh cpu
+          python3 -m pip install --no-index --no-deps dist/cpu/*.whl
+          python3 -I crates/operant-python/tests/test_bindings.py -v

@@ -42,3 +42,8 @@ inherits = "release"
 # Keep `debug = false`: `cutile-compiler` lowers `debug = true` into `tileiras -O0 -G`,
 # disabling GPU kernel optimizations (~18x slower benchmarks).
 debug = false
+
+# Unwind Rust panics at the Python boundary instead of aborting the interpreter.
+[profile.python]
+inherits = "release"
+panic = "unwind"
